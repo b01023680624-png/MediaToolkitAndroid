@@ -276,13 +276,13 @@ object ManifestParser {
             .replace("\$RepresentationID\$", repId)
             .replace("\$Bandwidth\$", bandwidth.toString())
         if (number != null) {
-            out = Regex("""\$Number(?:%0?(\d+)d)?\$""").replace(out) { m ->
+            out = Regex("\\\$Number(?:%0?(\\d+)d)?\\\$").replace(out) { m ->
                 val width = m.groupValues[1].toIntOrNull()
                 if (width != null && width > 0) number.toString().padStart(width, '0') else number.toString()
             }
         }
         if (time != null) {
-            out = Regex("""\$Time(?:%0?(\d+)d)?\$""").replace(out) { m ->
+            out = Regex("\\\$Time(?:%0?(\\d+)d)?\\\$").replace(out) { m ->
                 val width = m.groupValues[1].toIntOrNull()
                 if (width != null && width > 0) time.toString().padStart(width, '0') else time.toString()
             }
