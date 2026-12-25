@@ -12,20 +12,37 @@ android {
         applicationId = "com.mediatoolkit.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
+
+        buildConfigField("String", "UPDATE_REPO", "\"b01023680624-png/MediaToolkitAndroid\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && file(ksPath).isFile) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "mediatoolkit"
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sign with debug key if no custom release keystore is provided so CI builds are
-            // immediately installable and support seamless in-place updates across releases.
-            signingConfig = signingConfigs.getByName("debug")
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).isFile) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

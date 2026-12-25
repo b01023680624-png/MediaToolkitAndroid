@@ -74,7 +74,21 @@ jobs:
         run: gradle testDebugUnitTest --stacktrace
 
       - name: Build installable Android APK (arm64-v8a)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/release.p12
+            export ANDROID_KEYSTORE_PATH=/tmp/release.p12
+            trap 'rm -f /tmp/release.p12' EXIT
+            echo "Persistent release signing keystore loaded."
+          else
+            echo "Warning: ANDROID_KEYSTORE_BASE64 not set; falling back to debug keystore."
+          fi
           gradle assembleRelease --stacktrace
           cp app/build/outputs/apk/release/app-release.apk MediaToolkitAndroid.apk
           ls -lh MediaToolkitAndroid.apk
@@ -92,12 +106,16 @@ jobs:
 
           Standalone Android APK (**arm64-v8a**, Android 8.0+) with bundled **FFmpeg 9.1** and **mp4decrypt (Bento4)** — tap to install, no Termux required!
 
-          ### Included in Phase 1
-          - Paste `.m3u8` / `.mpd` URLs, full `N_m3u8DL-RE` / `curl` commands, or Share from any mobile browser
-          - Full-width tabbed **Video Quality / Audio Tracks / Subtitles** picker with search, `Best Only`, and full Track Details
-          - Track-aware concurrent resumable downloader with Pause / Resume (keeps all saved tracks & segments)
-          - Bundled ARM64 **mp4decrypt** CENC decryption + **FFmpeg 9.1** lossless `.mp4` / `.mkv` muxing into `Downloads/MediaToolkit/`
-          - Background Foreground Service with live notification progress
+          ### What's New in Phase 2 (v1.1.0)
+          - **In-App APK Updater:** Tap **Update** in the top bar (or Settings) to check GitHub Releases, download the latest APK with live progress, and launch Android's package installer directly (signed with a permanent release key for seamless in-place updates).
+          - **Live Speed, Downloaded Size & ETA:** Real-time `MB/s`, downloaded MB, and `mm:ss` ETA on Queue cards and in the notification bar.
+          - **"Already Added Before" Duplicate Detection:** Warns live and asks before duplicating items already in the Queue, persistent history (strips rotating auth tokens from URLs), or `Downloads/MediaToolkit/`.
+          - **Mobile Network & Storage Safety:** Automatic missing-segment rescue passes, optional Auto-Pause & Auto-Resume when Wi-Fi/mobile data drops and returns, low-storage pre-flight guard, strict `> 0 KB` export verification, and persistent DASH segment manifests across app restarts.
+          - **Critical-Phase Protection:** Confirmation dialogs before pausing/canceling during Merging, Decrypting, or Muxing, or removing unfinished jobs.
+          - **Edit Tracks Mid-Job:** Tap **Edit** on any paused/failed/queued job to add/remove video/audio/subtitle tracks, rename output, or switch MP4/MKV while keeping already-saved tracks (`✓ Saved`).
+          - **Update Link & Resume:** Tap **Update Link** when a signed URL expires to paste a fresh URL or full command and resume right where you left off without losing saved tracks or segments.
+
+          > **One-time upgrade note from `v1.0.0-build.2`:** Because `v1.1.0` introduces a permanent release signing key for in-app updates, uninstall `v1.0.0-build.2` once before installing `v1.1.0`. Every future update after `v1.1.0` will install directly in place via the in-app **Update** button!
 
           **Commit:** `__SHA__`
           EOF

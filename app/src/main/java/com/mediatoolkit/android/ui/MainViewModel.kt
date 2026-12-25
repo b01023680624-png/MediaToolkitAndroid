@@ -4,9 +4,13 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mediatoolkit.android.BuildConfig
+import com.mediatoolkit.android.core.AppUpdateInfo
+import com.mediatoolkit.android.core.AppUpdater
 import com.mediatoolkit.android.core.CommandParser
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.DownloadRepository
+import com.mediatoolkit.android.core.DuplicateMatch
 import com.mediatoolkit.android.core.NativeToolStatus
 import com.mediatoolkit.android.core.StreamProbeResult
 import com.mediatoolkit.android.core.StreamTrack
@@ -14,6 +18,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
+
+data class UpdateDialogState(
+    val visible: Boolean = false,
+    val checking: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val info: AppUpdateInfo? = null,
+    val downloadedApk: File? = null,
+    val error: String = ""
+)
 
 data class DownloaderUiState(
     val sourceInput: String = "",
@@ -32,6 +49,11 @@ data class DownloaderUiState(
     val selectedAudioIndices: Set<Int> = emptySet(),
     val selectedSubIndices: Set<Int> = emptySet(),
     val inspectedTrack: StreamTrack? = null,
+    val duplicateMatch: DuplicateMatch? = null,
+    val pendingDuplicateConfirm: DuplicateMatch? = null,
+    val pendingAutoStart: Boolean = true,
+    val historyCount: Int = 0,
+    val autoReconnect: Boolean = true,
     val darkTheme: Boolean = true,
     val toolStatuses: List<NativeToolStatus> = emptyList()
 )
@@ -47,10 +69,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             muxFormat = prefs.getString("mux_format", "mp4") ?: "mp4",
             threadCount = prefs.getInt("thread_count", 6),
             retryCount = prefs.getInt("retry_count", 3),
-            darkTheme = prefs.getBoolean("dark_theme", true)
+            darkTheme = prefs.getBoolean("dark_theme", true),
+            autoReconnect = repo.autoReconnectEnabled,
+            historyCount = repo.history.count()
         )
     )
     val ui: StateFlow<DownloaderUiState> = _ui.asStateFlow()
+
+    private val _updateState = MutableStateFlow(UpdateDialogState())
+    val updateState: StateFlow<UpdateDialogState> = _updateState.asStateFlow()
 
     init {
         refreshToolStatuses()
@@ -63,17 +90,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshDuplicateWarning() {
+        val st = _ui.value
+        val match = repo.findDuplicate(st.sourceInput, st.saveName, st.muxFormat)
+        _ui.value = st.copy(duplicateMatch = match, historyCount = repo.history.count())
+    }
+
     fun onSourceChanged(raw: String, autoProbeIfCommand: Boolean = true) {
         val parsed = CommandParser.parsePastedCommand(raw)
         if (parsed.detected && parsed.url.isNotBlank()) {
+            val newSave = if (parsed.saveName.isNotBlank()) parsed.saveName else _ui.value.saveName
+            val newFmt = if (parsed.muxFormat.isNotBlank()) parsed.muxFormat else _ui.value.muxFormat
+            val dup = repo.findDuplicate(parsed.url, newSave, newFmt)
             _ui.value = _ui.value.copy(
                 sourceInput = parsed.url,
                 headersText = if (parsed.headers.isNotEmpty()) parsed.headers.joinToString("\n") else _ui.value.headersText,
                 keysText = if (parsed.keys.isNotEmpty()) parsed.keys.joinToString("\n") else _ui.value.keysText,
-                saveName = if (parsed.saveName.isNotBlank()) parsed.saveName else _ui.value.saveName,
-                muxFormat = if (parsed.muxFormat.isNotBlank()) parsed.muxFormat else _ui.value.muxFormat,
+                saveName = newSave,
+                muxFormat = newFmt,
                 threadCount = parsed.threadCount ?: _ui.value.threadCount,
                 retryCount = parsed.retryCount ?: _ui.value.retryCount,
+                duplicateMatch = dup,
                 statusMessage = "Parsed command (${parsed.summary()}). Loading streams...",
                 isStatusError = false
             )
@@ -81,7 +118,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadStreams()
             }
         } else {
-            _ui.value = _ui.value.copy(sourceInput = raw)
+            val dup = repo.findDuplicate(raw, _ui.value.saveName, _ui.value.muxFormat)
+            _ui.value = _ui.value.copy(sourceInput = raw, duplicateMatch = dup)
         }
     }
 
@@ -94,27 +132,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateSaveName(v: String) { _ui.value = _ui.value.copy(saveName = v) }
-    fun updateMuxFormat(v: String) {
-        _ui.value = _ui.value.copy(muxFormat = v)
-        prefs.edit().putString("mux_format", v).apply()
+    fun updateSaveName(v: String) {
+        val dup = repo.findDuplicate(_ui.value.sourceInput, v, _ui.value.muxFormat)
+        _ui.value = _ui.value.copy(saveName = v, duplicateMatch = dup)
     }
+
+    fun updateMuxFormat(v: String) {
+        prefs.edit().putString("mux_format", v).apply()
+        val dup = repo.findDuplicate(_ui.value.sourceInput, _ui.value.saveName, v)
+        _ui.value = _ui.value.copy(muxFormat = v, duplicateMatch = dup)
+    }
+
     fun updateAutoMux(v: Boolean) { _ui.value = _ui.value.copy(autoMux = v) }
     fun updateKeysText(v: String) { _ui.value = _ui.value.copy(keysText = v) }
     fun updateHeadersText(v: String) { _ui.value = _ui.value.copy(headersText = v) }
+
     fun updateThreadCount(v: Int) {
         val c = v.coerceIn(1, 16)
         _ui.value = _ui.value.copy(threadCount = c)
         prefs.edit().putInt("thread_count", c).apply()
     }
+
     fun updateRetryCount(v: Int) {
         val c = v.coerceIn(0, 15)
         _ui.value = _ui.value.copy(retryCount = c)
         prefs.edit().putInt("retry_count", c).apply()
     }
+
     fun toggleDarkTheme(dark: Boolean) {
         _ui.value = _ui.value.copy(darkTheme = dark)
         prefs.edit().putBoolean("dark_theme", dark).apply()
+    }
+
+    fun toggleAutoReconnect(enabled: Boolean) {
+        repo.autoReconnectEnabled = enabled
+        _ui.value = _ui.value.copy(autoReconnect = enabled)
+    }
+
+    fun clearDownloadHistory() {
+        repo.history.clear()
+        refreshDuplicateWarning()
     }
 
     fun clearForm() {
@@ -128,6 +185,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedAudioIndices = emptySet(),
             selectedSubIndices = emptySet(),
             inspectedTrack = null,
+            duplicateMatch = null,
+            pendingDuplicateConfirm = null,
             statusMessage = "",
             isStatusError = false
         )
@@ -208,11 +267,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = _ui.value.copy(selectedSubIndices = next)
     }
 
-    fun inspectTrack(track: StreamTrack?) {
-        _ui.value = _ui.value.copy(inspectedTrack = track)
-    }
-
-    fun submitDownload(autoStart: Boolean): Boolean {
+    fun submitDownload(autoStart: Boolean, bypassDuplicateCheck: Boolean = false): Boolean {
         val state = _ui.value
         val url = state.sourceInput.trim()
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
@@ -230,6 +285,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return false
         }
 
+        if (!bypassDuplicateCheck) {
+            val dup = repo.findDuplicate(url, state.saveName, state.muxFormat)
+            if (dup != null) {
+                _ui.value = state.copy(
+                    duplicateMatch = dup,
+                    pendingDuplicateConfirm = dup,
+                    pendingAutoStart = autoStart
+                )
+                return false
+            }
+        }
+
         val headers = state.headersText.lines().map { it.trim() }.filter { it.isNotBlank() }
         val keys = state.keysText.lines().map { CommandParser.normalizeKey(it) }.filter { it.isNotBlank() }
 
@@ -242,15 +309,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoMux = state.autoMux,
             threadCount = state.threadCount,
             retryCount = state.retryCount,
+            probed = probed,
             selectedVideo = selVid,
             selectedAudios = selAuds,
             selectedSubtitles = selSubs,
             autoStart = autoStart
         )
         _ui.value = state.copy(
+            pendingDuplicateConfirm = null,
+            duplicateMatch = repo.findDuplicate(url, state.saveName, state.muxFormat),
+            historyCount = repo.history.count(),
             statusMessage = if (autoStart) "Download started! Check the Queue tab for live progress." else "Added to Queue.",
             isStatusError = false
         )
         return true
+    }
+
+    fun dismissDuplicateConfirm() {
+        _ui.value = _ui.value.copy(pendingDuplicateConfirm = null)
+    }
+
+    // ── #10 In-App APK Updater ───────────────────────────────────────────────────
+
+    fun openUpdateDialog() {
+        _updateState.value = UpdateDialogState(visible = true, checking = true)
+        viewModelScope.launch {
+            try {
+                val installedTag = prefs.getString("installed_release_tag", "").orEmpty()
+                val info = AppUpdater.checkForUpdate(
+                    repo = BuildConfig.UPDATE_REPO,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    installedTag = installedTag
+                )
+                _updateState.value = _updateState.value.copy(checking = false, info = info, error = "")
+            } catch (e: Exception) {
+                _updateState.value = _updateState.value.copy(
+                    checking = false,
+                    error = "Could not check updates: ${e.message}"
+                )
+            }
+        }
+    }
+
+    fun closeUpdateDialog() {
+        _updateState.value = UpdateDialogState(visible = false)
+    }
+
+    fun downloadAndInstallUpdate(context: Context) {
+        val info = _updateState.value.info ?: return
+        _updateState.value = _updateState.value.copy(
+            downloading = true,
+            downloadProgress = 0f,
+            error = ""
+        )
+        viewModelScope.launch {
+            try {
+                val apkFile = AppUpdater.downloadApk(context, info.apkDownloadUrl) { pct, done, total ->
+                    _updateState.value = _updateState.value.copy(
+                        downloadProgress = pct,
+                        downloadedBytes = done,
+                        totalBytes = total
+                    )
+                }
+                prefs.edit().putString("installed_release_tag", info.latestTag).apply()
+                _updateState.value = _updateState.value.copy(
+                    downloading = false,
+                    downloadProgress = 100f,
+                    downloadedApk = apkFile
+                )
+                AppUpdater.launchInstaller(context, apkFile)
+            } catch (e: Exception) {
+                _updateState.value = _updateState.value.copy(
+                    downloading = false,
+                    error = "Update download failed: ${e.message}"
+                )
+            }
+        }
     }
 }

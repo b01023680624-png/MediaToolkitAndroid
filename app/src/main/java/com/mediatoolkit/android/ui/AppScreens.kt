@@ -11,11 +11,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,15 +34,19 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -71,11 +78,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,15 +94,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mediatoolkit.android.BuildConfig
+import com.mediatoolkit.android.core.AppUpdater
 import com.mediatoolkit.android.core.DownloadJobState
+import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.JobStatus
 import com.mediatoolkit.android.core.StreamProbeResult
+import com.mediatoolkit.android.core.TrackKind
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaToolkitApp(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsState()
     val jobs by viewModel.jobs.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
     var currentTab by remember { mutableIntStateOf(0) }
     val activeCount = jobs.count { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
 
@@ -109,6 +123,13 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = { viewModel.openUpdateDialog() }) {
+                            Icon(Icons.Default.SystemUpdate, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Update", fontWeight = FontWeight.SemiBold)
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -163,7 +184,104 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
                 }
             }
         }
+
+        // #10 In-App APK Updater Dialog
+        if (updateState.visible) {
+            UpdateAppDialog(
+                state = updateState,
+                viewModel = viewModel
+            )
+        }
     }
+}
+
+@Composable
+fun UpdateAppDialog(state: UpdateDialogState, viewModel: MainViewModel) {
+    val context = LocalContext.current
+
+    AlertDialog(
+        onDismissRequest = { if (!state.downloading) viewModel.closeUpdateDialog() },
+        title = { Text("App Update", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Installed: v${BuildConfig.VERSION_NAME}",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                when {
+                    state.checking -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Checking GitHub Releases...")
+                        }
+                    }
+                    state.error.isNotBlank() -> {
+                        Text(state.error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                    }
+                    state.info != null -> {
+                        val info = state.info
+                        Text(
+                            if (info.updateAvailable) "New version available: ${info.latestTag}" else "You're up to date (${info.latestTag})",
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (info.updateAvailable) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                        )
+                        if (info.apkSizeBytes > 0L) {
+                            Text(
+                                "APK size: ${FormatUtils.formatBytes(info.apkSizeBytes)}",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (info.notes.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    info.notes.take(600),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 160.dp)
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(10.dp),
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        if (state.downloading) {
+                            LinearProgressIndicator(
+                                progress = { (state.downloadProgress / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "Downloading APK: ${FormatUtils.formatBytes(state.downloadedBytes)} / ${FormatUtils.formatBytes(state.totalBytes)}",
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val info = state.info
+            if (state.downloadedApk != null && !state.downloading) {
+                Button(onClick = { AppUpdater.launchInstaller(context, state.downloadedApk) }) {
+                    Text("Install APK")
+                }
+            } else if (info != null && !state.checking && !state.downloading) {
+                Button(onClick = { viewModel.downloadAndInstallUpdate(context) }) {
+                    Text(if (info.updateAvailable) "Download & Install" else "Reinstall ${info.latestTag}")
+                }
+            }
+        },
+        dismissButton = {
+            if (!state.downloading) {
+                TextButton(onClick = { viewModel.closeUpdateDialog() }) { Text("Close") }
+            }
+        }
+    )
 }
 
 @Composable
@@ -174,6 +292,46 @@ fun DownloadScreen(
 ) {
     val context = LocalContext.current
     var showAdvanced by remember { mutableStateOf(false) }
+
+    // #6 Duplicate confirmation dialog before adding a duplicate download
+    ui.pendingDuplicateConfirm?.let { dup ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissDuplicateConfirm() },
+            icon = { Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Already Added Before", fontWeight = FontWeight.Bold) },
+            text = { Text(dup.dialogText(), fontSize = 13.sp) },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (dup.jobId.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.dismissDuplicateConfirm()
+                                onOpenQueue()
+                            }
+                        ) {
+                            Text("View Existing")
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            val ok = viewModel.submitDownload(
+                                autoStart = ui.pendingAutoStart,
+                                bypassDuplicateCheck = true
+                            )
+                            if (ok && ui.pendingAutoStart) onOpenQueue()
+                        }
+                    ) {
+                        Text("Add Anyway")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissDuplicateConfirm() }) {
+                    Text("Don't Add")
+                }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -246,6 +404,37 @@ fun DownloadScreen(
                         fontWeight = FontWeight.Medium,
                         color = if (ui.isStatusError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer
                     )
+                }
+            }
+
+            // #6 Live Duplicate Warning Banner
+            ui.duplicateMatch?.let { dup ->
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = dup.bannerText(),
+                            modifier = Modifier.weight(1f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        if (dup.jobId.isNotBlank()) {
+                            Spacer(Modifier.width(6.dp))
+                            TextButton(onClick = onOpenQueue) {
+                                Text("View", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -321,7 +510,7 @@ fun DownloadScreen(
             }
         }
 
-        // Card 4: Expandable Advanced Options (Headers, Threads, Retries)
+        // Card 4: Expandable Advanced Options
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -390,7 +579,6 @@ fun StreamPickerCard(
     var subSearch by remember { mutableStateOf("") }
 
     SectionCard(title = "Available Qualities, Audio & Subtitles (${probe.totalCount})") {
-        // Live selection summary across all 3 tabs
         val vidLabel = if (ui.selectedVideoIndex >= 0) {
             probe.videos.getOrNull(ui.selectedVideoIndex)?.displayLabel() ?: "None"
         } else "Audio Only"
@@ -412,21 +600,9 @@ fun StreamPickerCard(
         Spacer(Modifier.height(8.dp))
 
         TabRow(selectedTabIndex = activeTab) {
-            Tab(
-                selected = activeTab == 0,
-                onClick = { activeTab = 0 },
-                text = { Text("Video (${probe.videos.size})", fontSize = 12.sp) }
-            )
-            Tab(
-                selected = activeTab == 1,
-                onClick = { activeTab = 1 },
-                text = { Text("Audio (${ui.selectedAudioIndices.size}/${probe.audios.size})", fontSize = 12.sp) }
-            )
-            Tab(
-                selected = activeTab == 2,
-                onClick = { activeTab = 2 },
-                text = { Text("Subs (${ui.selectedSubIndices.size}/${probe.subtitles.size})", fontSize = 12.sp) }
-            )
+            Tab(selected = activeTab == 0, onClick = { activeTab = 0 }, text = { Text("Video (${probe.videos.size})", fontSize = 12.sp) })
+            Tab(selected = activeTab == 1, onClick = { activeTab = 1 }, text = { Text("Audio (${ui.selectedAudioIndices.size}/${probe.audios.size})", fontSize = 12.sp) })
+            Tab(selected = activeTab == 2, onClick = { activeTab = 2 }, text = { Text("Subs (${ui.selectedSubIndices.size}/${probe.subtitles.size})", fontSize = 12.sp) })
         }
 
         Spacer(Modifier.height(8.dp))
@@ -444,15 +620,8 @@ fun StreamPickerCard(
                                 .padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            RadioButton(
-                                selected = ui.selectedVideoIndex == idx,
-                                onClick = { viewModel.selectVideo(idx) }
-                            )
-                            Text(
-                                text = track.displayLabel(),
-                                fontSize = 13.sp,
-                                modifier = Modifier.weight(1f)
-                            )
+                            RadioButton(selected = ui.selectedVideoIndex == idx, onClick = { viewModel.selectVideo(idx) })
+                            Text(text = track.displayLabel(), fontSize = 13.sp, modifier = Modifier.weight(1f))
                         }
                     }
                     Row(
@@ -462,10 +631,7 @@ fun StreamPickerCard(
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        RadioButton(
-                            selected = ui.selectedVideoIndex == -1,
-                            onClick = { viewModel.selectVideo(-1) }
-                        )
+                        RadioButton(selected = ui.selectedVideoIndex == -1, onClick = { viewModel.selectVideo(-1) })
                         Text("None (Audio / Subtitles Only)", fontSize = 13.sp)
                     }
                 }
@@ -501,15 +667,8 @@ fun StreamPickerCard(
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Checkbox(
-                                checked = idx in ui.selectedAudioIndices,
-                                onCheckedChange = { viewModel.toggleAudio(idx) }
-                            )
-                            Text(
-                                text = track.displayLabel(),
-                                fontSize = 13.sp,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Checkbox(checked = idx in ui.selectedAudioIndices, onCheckedChange = { viewModel.toggleAudio(idx) })
+                            Text(text = track.displayLabel(), fontSize = 13.sp, modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -544,33 +703,18 @@ fun StreamPickerCard(
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Checkbox(
-                                checked = idx in ui.selectedSubIndices,
-                                onCheckedChange = { viewModel.toggleSubtitle(idx) }
-                            )
-                            Text(
-                                text = track.displayLabel(),
-                                fontSize = 13.sp,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Checkbox(checked = idx in ui.selectedSubIndices, onCheckedChange = { viewModel.toggleSubtitle(idx) })
+                            Text(text = track.displayLabel(), fontSize = 13.sp, modifier = Modifier.weight(1f))
                         }
                     }
                 }
             }
         }
 
-        // Full untruncated Track Details inspector bar
         ui.inspectedTrack?.let { inspected ->
             Spacer(Modifier.height(8.dp))
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(10.dp)
-                ) {
+            Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                Column(Modifier.fillMaxWidth().padding(10.dp)) {
                     Text("Track Details", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(2.dp))
                     Text(inspected.detailSummaryLine(), fontSize = 12.sp)
@@ -580,9 +724,100 @@ fun StreamPickerCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
     val context = LocalContext.current
+
+    // #4 Critical-phase confirmation state (action = "pause" | "cancel")
+    var criticalPrompt by remember { mutableStateOf<Pair<DownloadJobState, String>?>(null) }
+    // #4 Remove confirmation on unfinished jobs
+    var removePromptJob by remember { mutableStateOf<DownloadJobState?>(null) }
+    // #2 Edit Tracks modal job
+    var editTracksJob by remember { mutableStateOf<DownloadJobState?>(null) }
+    // #1 Update Link modal job
+    var updateLinkJob by remember { mutableStateOf<DownloadJobState?>(null) }
+
+    // #4 Critical-Phase Warning Dialog (Decrypting / Merging / Muxing)
+    criticalPrompt?.let { (job, action) ->
+        val actionTitle = if (action == "pause") "Pause" else "Cancel"
+        val phase = job.criticalPhaseLabel.ifBlank { "Finalizing" }
+        AlertDialog(
+            onDismissRequest = { criticalPrompt = null },
+            icon = { Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.tertiary) },
+            title = { Text("$phase In Progress — Protected", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "\"${job.title}\" is currently ${phase.lowercase()}.\n\n" +
+                        "All segments are already downloaded. Waiting a moment lets ${phase.lowercase()} finish cleanly. " +
+                        "If you ${actionTitle.lowercase()} now, saved segments are kept, but ${phase.lowercase()} will restart from 0%."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        criticalPrompt = null
+                        if (action == "pause") viewModel.repo.pause(job.jobId) else viewModel.repo.cancel(job.jobId)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("$actionTitle Anyway")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { criticalPrompt = null }) {
+                    Text("Keep Running")
+                }
+            }
+        )
+    }
+
+    // #4 Unfinished Job Remove Guard
+    removePromptJob?.let { job ->
+        AlertDialog(
+            onDismissRequest = { removePromptJob = null },
+            title = { Text("Remove Unfinished Download?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Remove \"${job.title}\" from the queue?\n\n" +
+                        "It still has saved tracks/segments on disk so you can resume later. " +
+                        "Choose whether to delete its temporary files."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        removePromptJob = null
+                        viewModel.repo.remove(job.jobId, deleteWorkspace = true)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Remove & Delete Temp")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removePromptJob = null }) { Text("Keep in Queue") }
+            }
+        )
+    }
+
+    // #2 Edit Tracks Mid-Job Modal
+    editTracksJob?.let { job ->
+        EditTracksModal(
+            job = job,
+            viewModel = viewModel,
+            onDismiss = { editTracksJob = null }
+        )
+    }
+
+    // #1 Update Link & Resume Modal
+    updateLinkJob?.let { job ->
+        UpdateLinkModal(
+            job = job,
+            viewModel = viewModel,
+            onDismiss = { updateLinkJob = null }
+        )
+    }
 
     if (jobs.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -632,6 +867,17 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
                             .height(8.dp)
                     )
 
+                    // #7 Live Speed • Downloaded Size • ETA
+                    val metrics = job.speedMetricsText()
+                    if (metrics.isNotBlank()) {
+                        Text(
+                            text = metrics,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+
                     Text(
                         job.trackSummaryText(),
                         fontSize = 12.sp,
@@ -644,18 +890,25 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
-                            OutlinedButton(onClick = { viewModel.repo.pause(job.jobId) }) {
+                            OutlinedButton(onClick = {
+                                if (job.isCriticalPhase) criticalPrompt = job to "pause"
+                                else viewModel.repo.pause(job.jobId)
+                            }) {
                                 Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Pause")
                             }
                             OutlinedButton(
-                                onClick = { viewModel.repo.cancel(job.jobId) },
+                                onClick = {
+                                    if (job.isCriticalPhase) criticalPrompt = job to "cancel"
+                                    else viewModel.repo.cancel(job.jobId)
+                                },
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
                             ) {
                                 Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
@@ -671,8 +924,18 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
                                 Spacer(Modifier.width(4.dp))
                                 Text("Resume")
                             }
+                            OutlinedButton(onClick = { editTracksJob = job }) {
+                                Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Edit Tracks")
+                            }
+                            OutlinedButton(onClick = { updateLinkJob = job }) {
+                                Icon(Icons.Default.Link, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Update Link")
+                            }
                             OutlinedButton(
-                                onClick = { viewModel.repo.remove(job.jobId) },
+                                onClick = { removePromptJob = job },
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
                             ) {
                                 Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
@@ -697,14 +960,13 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
                                     Text("Play")
                                 }
                             }
-                            OutlinedButton(onClick = { viewModel.repo.remove(job.jobId) }) {
+                            OutlinedButton(onClick = { viewModel.repo.remove(job.jobId, deleteWorkspace = true) }) {
                                 Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Remove")
                             }
                         }
 
-                        Spacer(Modifier.weight(1f))
                         TextButton(onClick = { showLogs = !showLogs }) {
                             Text(if (showLogs) "Hide Logs" else "Logs (${job.logs.size})")
                         }
@@ -726,10 +988,7 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
                                 Text("Copy Log", fontSize = 12.sp)
                             }
                         }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.background
-                        ) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.background) {
                             Text(
                                 text = job.logs.takeLast(40).joinToString("\n").ifBlank { "(No log lines yet)" },
                                 modifier = Modifier
@@ -748,7 +1007,350 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
 }
 
 @Composable
+fun EditTracksModal(
+    job: DownloadJobState,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    var probed by remember(job.jobId) { mutableStateOf(viewModel.repo.loadProbedStreams(job.jobId)) }
+    var loading by remember { mutableStateOf(false) }
+    var errMsg by remember { mutableStateOf("") }
+    var saveName by remember(job.jobId) { mutableStateOf(job.saveName) }
+    var muxFmt by remember(job.jobId) { mutableStateOf(job.muxFormat) }
+    var activeTab by remember { mutableIntStateOf(0) }
+
+    val existingKeys = remember(job.tracks) { job.tracks.map { it.matchKey }.toSet() }
+    val savedKeys = remember(job.tracks) { job.tracks.filter { it.hasValidSavedFile() }.map { it.matchKey }.toSet() }
+
+    var selVidIdx by remember(probed) {
+        val p = probed
+        mutableIntStateOf(
+            if (p == null || p.videos.isEmpty()) -1
+            else p.videos.indexOfFirst { it.stableMatchKey() in existingKeys }.let { if (it >= 0) it else 0 }
+        )
+    }
+    var selAudIndices by remember(probed) {
+        val p = probed
+        mutableStateOf(
+            if (p == null) emptySet()
+            else p.audios.mapIndexedNotNull { idx, t -> if (t.stableMatchKey() in existingKeys) idx else null }.toSet()
+        )
+    }
+    var selSubIndices by remember(probed) {
+        val p = probed
+        mutableStateOf(
+            if (p == null) emptySet()
+            else p.subtitles.mapIndexedNotNull { idx, t -> if (t.stableMatchKey() in existingKeys) idx else null }.toSet()
+        )
+    }
+
+    fun reloadStreams() {
+        loading = true
+        errMsg = ""
+        scope.launch {
+            try {
+                val res = viewModel.repo.fetcher.probeStreams(job.sourceUrl, job.headers)
+                viewModel.repo.saveProbedStreams(job.jobId, res)
+                probed = res
+            } catch (e: Exception) {
+                errMsg = "Could not reload streams: ${e.message}"
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    LaunchedEffect(job.jobId) {
+        if (probed == null) reloadStreams()
+    }
+
+    fun commit(autoResume: Boolean) {
+        val p = probed ?: return
+        val vid = if (selVidIdx >= 0) p.videos.getOrNull(selVidIdx) else null
+        val auds = selAudIndices.sorted().mapNotNull { p.audios.getOrNull(it) }
+        val subs = selSubIndices.sorted().mapNotNull { p.subtitles.getOrNull(it) }
+        if (vid == null && auds.isEmpty() && subs.isEmpty()) {
+            errMsg = "Select at least one Video, Audio, or Subtitle track."
+            return
+        }
+        try {
+            viewModel.repo.updateJobTracks(
+                jobId = job.jobId,
+                probed = p,
+                selectedVideo = vid,
+                selectedAudios = auds,
+                selectedSubtitles = subs,
+                saveName = saveName,
+                muxFormat = muxFmt,
+                autoResume = autoResume
+            )
+            Toast.makeText(context, if (autoResume) "Tracks updated & resuming!" else "Tracks updated!", Toast.LENGTH_SHORT).show()
+            onDismiss()
+        } catch (e: Exception) {
+            errMsg = e.message ?: "Failed to save tracks"
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit Selected Tracks", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Tracks marked '✓ Saved' are already on disk and will NOT be re-downloaded if kept.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = saveName,
+                    onValueChange = { saveName = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Output Name") },
+                    singleLine = true
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(selected = muxFmt == "mp4", onClick = { muxFmt = "mp4" }, label = { Text("MP4") })
+                    FilterChip(selected = muxFmt == "mkv", onClick = { muxFmt = "mkv" }, label = { Text("MKV") })
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { reloadStreams() }, enabled = !loading) {
+                        Text(if (loading) "Loading..." else "Reload")
+                    }
+                }
+                if (errMsg.isNotBlank()) {
+                    Text(errMsg, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+                val p = probed
+                if (loading && p == null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Loading available tracks...")
+                    }
+                } else if (p != null) {
+                    TabRow(selectedTabIndex = activeTab) {
+                        Tab(selected = activeTab == 0, onClick = { activeTab = 0 }, text = { Text("Video (${p.videos.size})", fontSize = 11.sp) })
+                        Tab(selected = activeTab == 1, onClick = { activeTab = 1 }, text = { Text("Audio (${selAudIndices.size}/${p.audios.size})", fontSize = 11.sp) })
+                        Tab(selected = activeTab == 2, onClick = { activeTab = 2 }, text = { Text("Subs (${selSubIndices.size}/${p.subtitles.size})", fontSize = 11.sp) })
+                    }
+                    when (activeTab) {
+                        0 -> {
+                            p.videos.forEachIndexed { idx, t ->
+                                val saved = t.stableMatchKey() in savedKeys
+                                val prefix = if (saved) "✓ Saved • " else ""
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { selVidIdx = idx },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(selected = selVidIdx == idx, onClick = { selVidIdx = idx })
+                                    Text("$prefix${t.displayLabel()}", fontSize = 12.sp)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clickable { selVidIdx = -1 },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = selVidIdx == -1, onClick = { selVidIdx = -1 })
+                                Text("None (Audio Only)", fontSize = 12.sp)
+                            }
+                        }
+                        1 -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = { selAudIndices = if (p.audios.isNotEmpty()) setOf(0) else emptySet() }) { Text("Best Only", fontSize = 12.sp) }
+                                TextButton(onClick = { selAudIndices = p.audios.indices.toSet() }) { Text("All", fontSize = 12.sp) }
+                                TextButton(onClick = { selAudIndices = emptySet() }) { Text("None", fontSize = 12.sp) }
+                            }
+                            p.audios.forEachIndexed { idx, t ->
+                                val saved = t.stableMatchKey() in savedKeys
+                                val prefix = if (saved) "✓ Saved • " else ""
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        selAudIndices = if (idx in selAudIndices) selAudIndices - idx else selAudIndices + idx
+                                    },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = idx in selAudIndices,
+                                        onCheckedChange = {
+                                            selAudIndices = if (idx in selAudIndices) selAudIndices - idx else selAudIndices + idx
+                                        }
+                                    )
+                                    Text("$prefix${t.displayLabel()}", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        2 -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = { selSubIndices = p.subtitles.indices.toSet() }) { Text("All", fontSize = 12.sp) }
+                                TextButton(onClick = { selSubIndices = emptySet() }) { Text("None", fontSize = 12.sp) }
+                            }
+                            p.subtitles.forEachIndexed { idx, t ->
+                                val saved = t.stableMatchKey() in savedKeys
+                                val prefix = if (saved) "✓ Saved • " else ""
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        selSubIndices = if (idx in selSubIndices) selSubIndices - idx else selSubIndices + idx
+                                    },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = idx in selSubIndices,
+                                        onCheckedChange = {
+                                            selSubIndices = if (idx in selSubIndices) selSubIndices - idx else selSubIndices + idx
+                                        }
+                                    )
+                                    Text("$prefix${t.displayLabel()}", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { commit(autoResume = false) }, enabled = probed != null && !loading) {
+                    Text("Save")
+                }
+                Button(
+                    onClick = { commit(autoResume = true) },
+                    enabled = probed != null && !loading,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                ) {
+                    Text("Save & Resume")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun UpdateLinkModal(
+    job: DownloadJobState,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var inputText by remember(job.jobId) { mutableStateOf(job.sourceUrl) }
+    var busy by remember { mutableStateOf(false) }
+    var errMsg by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("Update Link & Resume", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Paste a fresh stream URL or full N_m3u8DL-RE / curl command (for example if the old token expired).\n" +
+                        "All already-saved tracks and downloaded segments will be kept!",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Paste fresh URL or command...") },
+                    minLines = 3,
+                    maxLines = 5
+                )
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        if (clip.isNotBlank()) inputText = clip
+                    }
+                ) {
+                    Icon(Icons.Default.ContentPaste, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Paste From Clipboard")
+                }
+                if (busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Refreshing stream manifest & track links...", fontSize = 12.sp)
+                    }
+                }
+                if (errMsg.isNotBlank()) {
+                    Text(errMsg, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !busy && inputText.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                onClick = {
+                    busy = true
+                    errMsg = ""
+                    scope.launch {
+                        try {
+                            viewModel.repo.updateJobLink(job.jobId, inputText, autoResume = true)
+                            Toast.makeText(context, "Stream link updated — resuming!", Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        } catch (e: Exception) {
+                            errMsg = e.message ?: "Could not update link"
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            ) {
+                Text("Save & Resume")
+            }
+        },
+        dismissButton = {
+            if (!busy) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
+}
+
+@Composable
 fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
+    var confirmClearHistory by remember { mutableStateOf(false) }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHistory = false },
+            title = { Text("Clear Download History?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Clear all ${ui.historyCount} remembered download(s) used for duplicate detection?\n\n(Your actual video files and active Queue jobs will NOT be deleted.)")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmClearHistory = false
+                        viewModel.clearDownloadHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Clear History")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -756,6 +1358,25 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // #10 App Updates Card
+        SectionCard(title = "App Updates") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("MediaToolkit Android v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("Source: ${BuildConfig.UPDATE_REPO}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Button(onClick = { viewModel.openUpdateDialog() }) {
+                    Icon(Icons.Default.SystemUpdate, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Check")
+                }
+            }
+        }
+
         SectionCard(title = "Bundled Native Engines (ARM64)") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -790,7 +1411,23 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
             }
         }
 
-        SectionCard(title = "Preferences") {
+        SectionCard(title = "Downloader Safety & Preferences") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-Resume on Reconnect", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Auto-pause if Wi-Fi/mobile data drops and resume when back online",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = ui.autoReconnect, onCheckedChange = { viewModel.toggleAutoReconnect(it) })
+            }
+            Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -799,8 +1436,29 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                 Text("Dark Mode", fontSize = 14.sp)
                 Switch(checked = ui.darkTheme, onCheckedChange = { viewModel.toggleDarkTheme(it) })
             }
-            Spacer(Modifier.height(8.dp))
-            Text("Default Download Folder: Downloads/MediaToolkit/", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Duplicate History", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "${ui.historyCount} remembered download(s)",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = { confirmClearHistory = true },
+                    enabled = ui.historyCount > 0
+                ) {
+                    Text("Clear History")
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Default Download Folder: Downloads/MediaToolkit/", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))
             Text("Parallel Download Threads: ${ui.threadCount}", fontSize = 13.sp)
             Slider(
@@ -815,15 +1473,6 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                 onValueChange = { viewModel.updateRetryCount(it.toInt()) },
                 valueRange = 0f..10f,
                 steps = 9
-            )
-        }
-
-        SectionCard(title = "About") {
-            Text("MediaToolkit Android v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.Bold)
-            Text(
-                "Phase 1: Native HLS/DASH concurrent resumable downloader + bundled ARM64 mp4decrypt & FFmpeg lossless muxer.",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -854,11 +1503,17 @@ private fun StatusChip(status: JobStatus, activePhase: String) {
         activePhase.replaceFirstChar { it.uppercase() } + "..."
     } else status.label
 
-    val (bg, fg) = when (status) {
-        JobStatus.COMPLETED -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-        JobStatus.FAILED -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
-        JobStatus.RUNNING -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
-        else -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+    val (bg, fg) = when {
+        status == JobStatus.RUNNING && activePhase in setOf("merging", "decrypting", "muxing") ->
+            MaterialTheme.colorScheme.tertiary to MaterialTheme.colorScheme.onPrimary
+        status == JobStatus.COMPLETED ->
+            MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+        status == JobStatus.FAILED ->
+            MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+        status == JobStatus.RUNNING ->
+            MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+        else ->
+            MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Surface(shape = RoundedCornerShape(12.dp), color = bg) {

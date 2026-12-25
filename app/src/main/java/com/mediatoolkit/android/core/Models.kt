@@ -1,6 +1,7 @@
 package com.mediatoolkit.android.core
 
 import java.io.File
+import java.util.Locale
 
 enum class TrackKind { VIDEO, AUDIO, SUBTITLE }
 
@@ -13,6 +14,37 @@ enum class JobStatus(val label: String) {
     COMPLETED("Completed"),
     FAILED("Failed"),
     CANCELED("Canceled")
+}
+
+object FormatUtils {
+    fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var v = bytes.toDouble()
+        var idx = 0
+        while (v >= 1024.0 && idx < units.lastIndex) {
+            v /= 1024.0
+            idx++
+        }
+        return if (idx == 0) "${bytes} B" else String.format(Locale.US, "%.1f %s", v, units[idx])
+    }
+
+    fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return ""
+        return "${formatBytes(bytesPerSec)}/s"
+    }
+
+    fun formatEta(seconds: Long): String {
+        if (seconds <= 0L || seconds > 86400L * 7) return ""
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
+    }
 }
 
 data class ParsedCommand(
@@ -79,6 +111,16 @@ data class StreamTrack(
             return lower.substringAfter("x").toIntOrNull() ?: 0
         }
 
+    /**
+     * Token-independent identity key used to preserve already-saved tracks across Edit Tracks
+     * and Update Link operations even after signed manifest URLs expire and change.
+     */
+    fun stableMatchKey(): String = when (kind) {
+        TrackKind.VIDEO -> "V|${resolution.lowercase()}|${bandwidthKbps}|${codecs.substringBefore(".").lowercase()}|${groupId.lowercase()}"
+        TrackKind.AUDIO -> "A|${groupId.lowercase()}|${language.lowercase()}|${name.lowercase()}|${bandwidthKbps}|${channels}"
+        TrackKind.SUBTITLE -> "S|${groupId.lowercase()}|${language.lowercase()}|${name.lowercase()}|${role.lowercase()}|${extension.lowercase()}"
+    }
+
     private fun isUuidLike(value: String): Boolean =
         Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", RegexOption.IGNORE_CASE)
             .containsMatchIn(value)
@@ -107,7 +149,7 @@ data class StreamTrack(
             }
             if (bandwidthKbps > 0) {
                 parts += if (bandwidthKbps >= 1000) {
-                    String.format(java.util.Locale.US, "%.2f Mbps", bandwidthKbps / 1000.0)
+                    String.format(Locale.US, "%.2f Mbps", bandwidthKbps / 1000.0)
                 } else {
                     "$bandwidthKbps Kbps"
                 }
@@ -168,7 +210,7 @@ data class StreamTrack(
         if (language.isNotBlank()) fields += "Lang: $language"
         if (bandwidthKbps > 0) {
             val bw = if (bandwidthKbps >= 1000) {
-                String.format(java.util.Locale.US, "%.2f Mbps", bandwidthKbps / 1000.0)
+                String.format(Locale.US, "%.2f Mbps", bandwidthKbps / 1000.0)
             } else {
                 "$bandwidthKbps Kbps"
             }
@@ -201,6 +243,7 @@ data class TrackTask(
     val language: String,
     val mediaUrl: String,
     val extension: String,
+    val matchKey: String = "",
     val preResolved: ResolvedMediaPlaylist? = null,
     val status: TrackStatus = TrackStatus.PENDING,
     val progress: Float = 0f,
@@ -230,11 +273,35 @@ data class DownloadJobState(
     val progress: Float = 0f,
     val detail: String = "Waiting in queue...",
     val activePhase: String = "", // "" | "downloading" | "merging" | "decrypting" | "muxing"
+    val speedBytesPerSec: Long = 0L,
+    val downloadedBytes: Long = 0L,
+    val etaSeconds: Long = 0L,
+    val hasProbedStreams: Boolean = false,
+    val pausedByNetworkLoss: Boolean = false,
     val outputPath: String = "",
     val outputUri: String = "",
     val logs: List<String> = emptyList(),
     val createdAt: String = ""
 ) {
+    val isCriticalPhase: Boolean
+        get() = status == JobStatus.RUNNING && activePhase in setOf("merging", "decrypting", "muxing")
+
+    val criticalPhaseLabel: String
+        get() = when (activePhase) {
+            "merging" -> "Merging"
+            "decrypting" -> "Decrypting"
+            "muxing" -> "Muxing"
+            else -> ""
+        }
+
+    fun speedMetricsText(): String {
+        val parts = mutableListOf<String>()
+        if (speedBytesPerSec > 0L) parts += FormatUtils.formatSpeed(speedBytesPerSec)
+        if (downloadedBytes > 0L) parts += FormatUtils.formatBytes(downloadedBytes)
+        if (etaSeconds > 0L) parts += "ETA ${FormatUtils.formatEta(etaSeconds)}"
+        return parts.joinToString("  •  ")
+    }
+
     fun trackSummaryText(): String {
         val parts = tracks.map { t ->
             val st = if (t.hasValidSavedFile()) TrackStatus.COMPLETED else t.status

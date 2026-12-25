@@ -2,6 +2,10 @@ package com.mediatoolkit.android.core
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import androidx.core.content.ContextCompat
 import com.mediatoolkit.android.service.DownloadForegroundService
 import kotlinx.coroutines.CancellationException
@@ -28,7 +32,9 @@ class DownloadRepository private constructor(private val appContext: Context) {
     val fetcher = ManifestFetcher()
     val nativeTools = NativeTools(appContext)
     val engine = DownloadEngine(appContext, fetcher, nativeTools)
+    val history = DownloadHistory(File(appContext.filesDir, "download_history.json"))
 
+    private val prefs = appContext.getSharedPreferences("mediatoolkit_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateFile = File(appContext.filesDir, "jobs_state.json")
 
@@ -38,60 +44,202 @@ class DownloadRepository private constructor(private val appContext: Context) {
     private val activeCoroutines = ConcurrentHashMap<String, Job>()
     private val stopFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val networkPauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
+
+    @Volatile
+    var autoReconnectEnabled: Boolean = prefs.getBoolean("auto_reconnect", true)
+        set(value) {
+            field = value
+            prefs.edit().putBoolean("auto_reconnect", value).apply()
+        }
 
     init {
         loadPersistedJobs()
+        for (j in _jobs.value) {
+            history.recordJob(j)
+        }
+        registerNetworkCallback()
     }
 
-    fun enqueue(
+    private fun registerNetworkCallback() {
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    if (!autoReconnectEnabled) return
+                    // Pause any actively downloading (non-critical) jobs so they resume cleanly when back online!
+                    val running = _jobs.value.filter { it.status == JobStatus.RUNNING && !it.isCriticalPhase }
+                    for (job in running) {
+                        networkPauseFlags[job.jobId]?.set(true)
+                        pauseFlags[job.jobId]?.set(true)
+                        stopFlags[job.jobId]?.set(true)
+                        activeCoroutines[job.jobId]?.cancel()
+                        appendLog(job.jobId, "Network disconnected — auto-pausing (will auto-resume when back online)...")
+                    }
+                }
+
+                override fun onAvailable(network: Network) {
+                    if (!autoReconnectEnabled) return
+                    val toResume = _jobs.value.filter { it.status == JobStatus.PAUSED && it.pausedByNetworkLoss }
+                    for (job in toResume) {
+                        appendLog(job.jobId, "Network restored — auto-resuming download ✓")
+                        resume(job.jobId)
+                    }
+                }
+            })
+        } catch (_: Exception) {
+        }
+    }
+
+    fun findDuplicate(url: String, saveName: String, muxFormat: String): DuplicateMatch? =
+        history.findDuplicate(
+            url = url,
+            saveName = saveName,
+            muxFormat = muxFormat,
+            queueJobs = _jobs.value,
+            context = appContext
+        )
+
+    fun saveProbedStreams(jobId: String, probed: StreamProbeResult) {
+        try {
+            val dir = engine.workspaceDir(jobId).apply { mkdirs() }
+            val obj = JSONObject()
+            obj.put("manifestType", probed.manifestType)
+            obj.put("sourceUrl", probed.sourceUrl)
+
+            fun serializeTracks(list: List<StreamTrack>): JSONArray {
+                val arr = JSONArray()
+                for (t in list) {
+                    val o = JSONObject()
+                    o.put("kind", t.kind.name)
+                    o.put("index", t.index)
+                    o.put("groupId", t.groupId)
+                    o.put("resolution", t.resolution)
+                    o.put("bandwidthBps", t.bandwidthBps)
+                    o.put("codecs", t.codecs)
+                    o.put("frameRate", t.frameRate)
+                    o.put("language", t.language)
+                    o.put("name", t.name)
+                    o.put("channels", t.channels)
+                    o.put("role", t.role)
+                    o.put("extension", t.extension)
+                    o.put("mediaUrl", t.mediaUrl)
+                    arr.put(o)
+                }
+                return arr
+            }
+
+            obj.put("videos", serializeTracks(probed.videos))
+            obj.put("audios", serializeTracks(probed.audios))
+            obj.put("subtitles", serializeTracks(probed.subtitles))
+            File(dir, "probed.json").writeText(obj.toString(2))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadProbedStreams(jobId: String): StreamProbeResult? {
+        val f = File(engine.workspaceDir(jobId), "probed.json")
+        if (!f.isFile) return null
+        return try {
+            val obj = JSONObject(f.readText())
+            fun parseArr(key: String, kind: TrackKind): List<StreamTrack> {
+                val arr = obj.optJSONArray(key) ?: return emptyList()
+                val out = mutableListOf<StreamTrack>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    out += StreamTrack(
+                        kind = kind,
+                        index = o.optInt("index", i),
+                        groupId = o.optString("groupId", ""),
+                        resolution = o.optString("resolution", ""),
+                        bandwidthBps = o.optLong("bandwidthBps", 0L),
+                        codecs = o.optString("codecs", ""),
+                        frameRate = o.optString("frameRate", ""),
+                        language = o.optString("language", ""),
+                        name = o.optString("name", ""),
+                        channels = o.optString("channels", ""),
+                        role = o.optString("role", ""),
+                        extension = o.optString("extension", ""),
+                        mediaUrl = o.optString("mediaUrl", "")
+                    )
+                }
+                return out
+            }
+            StreamProbeResult(
+                manifestType = obj.optString("manifestType", "HLS"),
+                sourceUrl = obj.optString("sourceUrl", ""),
+                videos = parseArr("videos", TrackKind.VIDEO),
+                audios = parseArr("audios", TrackKind.AUDIO),
+                subtitles = parseArr("subtitles", TrackKind.SUBTITLE)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildTrackTasks(
         sourceUrl: String,
-        headers: List<String>,
-        keys: List<String>,
-        saveName: String,
-        muxFormat: String,
-        autoMux: Boolean,
-        threadCount: Int,
-        retryCount: Int,
         selectedVideo: StreamTrack?,
         selectedAudios: List<StreamTrack>,
         selectedSubtitles: List<StreamTrack>,
-        autoStart: Boolean = true
-    ): DownloadJobState {
-        val jobId = UUID.randomUUID().toString().take(8)
-        val tracks = mutableListOf<TrackTask>()
+        existingTracks: List<TrackTask> = emptyList()
+    ): List<TrackTask> {
+        // Index existing saved tracks by matchKey so Edit Tracks NEVER re-downloads them!
+        val existingByKey = existingTracks
+            .filter { it.matchKey.isNotBlank() }
+            .associateBy { it.matchKey }
 
+        fun makeTrack(
+            defaultId: String,
+            track: StreamTrack,
+            label: String,
+            ext: String
+        ): TrackTask {
+            val key = track.stableMatchKey()
+            val prev = existingByKey[key]
+            if (prev != null && prev.hasValidSavedFile()) {
+                return prev.copy(
+                    label = label,
+                    mediaUrl = track.mediaUrl,
+                    preResolved = track.preResolved ?: prev.preResolved,
+                    status = TrackStatus.COMPLETED,
+                    progress = 100f
+                )
+            }
+            return TrackTask(
+                trackId = prev?.trackId ?: defaultId,
+                kind = track.kind,
+                label = label,
+                language = track.language,
+                mediaUrl = track.mediaUrl,
+                extension = ext,
+                matchKey = key,
+                preResolved = track.preResolved,
+                status = TrackStatus.PENDING,
+                progress = prev?.progress ?: 0f,
+                savedFile = prev?.savedFile.orEmpty()
+            )
+        }
+
+        val tracks = mutableListOf<TrackTask>()
         if (selectedVideo != null) {
-            tracks += TrackTask(
-                trackId = "video_0",
-                kind = TrackKind.VIDEO,
+            tracks += makeTrack(
+                defaultId = "video_0",
+                track = selectedVideo,
                 label = "Video (${selectedVideo.resolution.ifBlank { "Best" }})",
-                language = "",
-                mediaUrl = selectedVideo.mediaUrl,
-                extension = selectedVideo.extension,
-                preResolved = selectedVideo.preResolved
+                ext = selectedVideo.extension
             )
         }
         selectedAudios.forEachIndexed { i, a ->
-            tracks += TrackTask(
-                trackId = "audio_$i",
-                kind = TrackKind.AUDIO,
-                label = "Audio (${a.name.ifBlank { a.language }.ifBlank { a.groupId }.ifBlank { "#${i + 1}" }})",
-                language = a.language,
-                mediaUrl = a.mediaUrl,
-                extension = a.extension,
-                preResolved = a.preResolved
-            )
+            val lbl = "Audio (${a.name.ifBlank { a.language }.ifBlank { a.groupId }.ifBlank { "#${i + 1}" }})"
+            tracks += makeTrack("audio_$i", a, lbl, a.extension)
         }
         selectedSubtitles.forEachIndexed { i, s ->
-            tracks += TrackTask(
-                trackId = "sub_$i",
-                kind = TrackKind.SUBTITLE,
-                label = "Sub (${s.name.ifBlank { s.language }.ifBlank { "#${i + 1}" }})",
-                language = s.language,
-                mediaUrl = s.mediaUrl,
-                extension = s.extension.ifBlank { "vtt" },
-                preResolved = s.preResolved
-            )
+            val lbl = "Sub (${s.name.ifBlank { s.language }.ifBlank { "#${i + 1}" }})"
+            tracks += makeTrack("sub_$i", s, lbl, s.extension.ifBlank { "vtt" })
         }
 
         if (tracks.isEmpty()) {
@@ -103,6 +251,32 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 mediaUrl = sourceUrl,
                 extension = ""
             )
+        }
+        return tracks
+    }
+
+    fun enqueue(
+        sourceUrl: String,
+        headers: List<String>,
+        keys: List<String>,
+        saveName: String,
+        muxFormat: String,
+        autoMux: Boolean,
+        threadCount: Int,
+        retryCount: Int,
+        probed: StreamProbeResult?,
+        selectedVideo: StreamTrack?,
+        selectedAudios: List<StreamTrack>,
+        selectedSubtitles: List<StreamTrack>,
+        autoStart: Boolean = true
+    ): DownloadJobState {
+        val jobId = UUID.randomUUID().toString().take(8)
+        val tracks = buildTrackTasks(sourceUrl, selectedVideo, selectedAudios, selectedSubtitles)
+        if (probed != null) {
+            saveProbedStreams(jobId, probed)
+        }
+        for (t in tracks) {
+            t.preResolved?.let { engine.saveResolvedPlaylist(jobId, t.trackId, it) }
         }
 
         val cleanName = CommandParser.sanitizeFilename(saveName).ifBlank {
@@ -122,11 +296,13 @@ class DownloadRepository private constructor(private val appContext: Context) {
             retryCount = retryCount.coerceIn(0, 15),
             tracks = tracks,
             status = if (autoStart) JobStatus.QUEUED else JobStatus.PAUSED,
+            hasProbedStreams = probed != null,
             detail = if (autoStart) "Queued..." else "Added to queue (Paused)",
             createdAt = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         )
 
         _jobs.value = listOf(job) + _jobs.value
+        history.recordJob(job)
         savePersistedJobs()
         if (autoStart) {
             scheduleNext()
@@ -134,13 +310,164 @@ class DownloadRepository private constructor(private val appContext: Context) {
         return job
     }
 
+    /**
+     * #2 Edit Tracks mid-job while preserving every ✓ Saved track already on disk.
+     */
+    fun updateJobTracks(
+        jobId: String,
+        probed: StreamProbeResult,
+        selectedVideo: StreamTrack?,
+        selectedAudios: List<StreamTrack>,
+        selectedSubtitles: List<StreamTrack>,
+        saveName: String,
+        muxFormat: String,
+        autoResume: Boolean
+    ): String {
+        val current = _jobs.value.find { it.jobId == jobId }
+            ?: throw IllegalArgumentException("Job not found")
+        if (current.status == JobStatus.RUNNING) {
+            throw IllegalStateException("Pause the job before editing tracks.")
+        }
+
+        saveProbedStreams(jobId, probed)
+        val newTracks = buildTrackTasks(
+            sourceUrl = current.sourceUrl,
+            selectedVideo = selectedVideo,
+            selectedAudios = selectedAudios,
+            selectedSubtitles = selectedSubtitles,
+            existingTracks = current.tracks
+        )
+        for (t in newTracks) {
+            t.preResolved?.let { engine.saveResolvedPlaylist(jobId, t.trackId, it) }
+        }
+
+        val cleanName = CommandParser.sanitizeFilename(saveName).ifBlank { current.saveName }
+        val fmt = if (muxFormat.equals("mkv", true)) "mkv" else "mp4"
+        val keptSaved = newTracks.count { it.hasValidSavedFile() }
+
+        updateJob(jobId) { job ->
+            job.copy(
+                title = cleanName,
+                saveName = cleanName,
+                muxFormat = fmt,
+                tracks = newTracks,
+                hasProbedStreams = true,
+                detail = "Tracks updated ($keptSaved saved kept) — tap Resume to continue"
+            )
+        }
+        val summary = newTracks.joinToString(" • ") {
+            "${if (it.hasValidSavedFile()) "✓" else "○"} ${it.label}"
+        }
+        appendLog(jobId, "--- Edited tracks: $summary ---")
+        savePersistedJobs()
+        if (autoResume) {
+            resume(jobId)
+        }
+        return summary
+    }
+
+    /**
+     * #1 Update Link & Resume: refreshes expired URL, headers, keys, and track segment playlists
+     * while keeping 100% of already-completed tracks and downloaded tmp/ segments!
+     */
+    suspend fun updateJobLink(
+        jobId: String,
+        rawUrlOrCommand: String,
+        autoResume: Boolean = true
+    ): String {
+        val current = _jobs.value.find { it.jobId == jobId }
+            ?: throw IllegalArgumentException("Job not found")
+        if (current.status == JobStatus.RUNNING) {
+            throw IllegalStateException("Pause the job before updating its link.")
+        }
+
+        val parsed = CommandParser.parsePastedCommand(rawUrlOrCommand)
+        val newUrl = when {
+            parsed.detected && parsed.url.isNotBlank() -> parsed.url
+            parsed.url.isNotBlank() -> parsed.url
+            else -> rawUrlOrCommand.trim().removeSurrounding("\"").removeSurrounding("'")
+        }
+        if (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true)) {
+            throw IllegalArgumentException("Enter a valid http:// or https:// URL or full N_m3u8DL-RE / curl command.")
+        }
+
+        val newHeaders = if (parsed.headers.isNotEmpty()) parsed.headers else current.headers
+        val newKeys = if (parsed.keys.isNotEmpty()) parsed.keys else current.keys
+        val newFmt = if (parsed.muxFormat.isNotBlank()) parsed.muxFormat else current.muxFormat
+
+        // Re-probe the refreshed manifest so incomplete tracks get fresh signed URLs/DASH segments!
+        var refreshedProbed: StreamProbeResult? = null
+        val refreshedTracks = try {
+            val probed = fetcher.probeStreams(newUrl, newHeaders)
+            refreshedProbed = probed
+            saveProbedStreams(jobId, probed)
+            val allFresh = probed.videos + probed.audios + probed.subtitles
+            val byKey = allFresh.associateBy { it.stableMatchKey() }
+
+            current.tracks.map { old ->
+                if (old.hasValidSavedFile()) {
+                    old // Already saved on disk — never touch!
+                } else {
+                    val matched = byKey[old.matchKey]
+                        ?: allFresh.firstOrNull { it.kind == old.kind && it.language.equals(old.language, true) }
+                        ?: allFresh.firstOrNull { it.kind == old.kind }
+                    if (matched != null) {
+                        matched.preResolved?.let { engine.saveResolvedPlaylist(jobId, old.trackId, it) }
+                        old.copy(
+                            mediaUrl = matched.mediaUrl,
+                            preResolved = matched.preResolved,
+                            status = TrackStatus.PENDING,
+                            error = ""
+                        )
+                    } else {
+                        old.copy(status = TrackStatus.PENDING, error = "")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // If manifest couldn't be re-probed (e.g. direct single media playlist), update mediaUrl on single track
+            appendLog(jobId, "WARN: Could not re-probe refreshed manifest (${e.message}); updating base URL directly.")
+            if (current.tracks.size == 1 && !current.tracks[0].hasValidSavedFile()) {
+                listOf(current.tracks[0].copy(mediaUrl = newUrl, preResolved = null, status = TrackStatus.PENDING, error = ""))
+            } else {
+                current.tracks.map { if (it.hasValidSavedFile()) it else it.copy(status = TrackStatus.PENDING, error = "") }
+            }
+        }
+
+        val parts = mutableListOf("URL")
+        if (parsed.headers.isNotEmpty()) parts += "${newHeaders.size} header(s)"
+        if (parsed.keys.isNotEmpty()) parts += "${newKeys.size} key(s)"
+        if (refreshedProbed != null) parts += "refreshed track links"
+        val summary = parts.joinToString(", ")
+
+        updateJob(jobId) { job ->
+            job.copy(
+                sourceUrl = newUrl,
+                headers = newHeaders,
+                keys = newKeys,
+                muxFormat = newFmt,
+                tracks = refreshedTracks,
+                hasProbedStreams = job.hasProbedStreams || refreshedProbed != null,
+                pausedByNetworkLoss = false,
+                detail = "Updated stream link ($summary) — keeping saved tracks & segments"
+            )
+        }
+        appendLog(jobId, "--- Updated stream source ($summary) while keeping saved files ---")
+        savePersistedJobs()
+        if (autoResume) {
+            resume(jobId)
+        }
+        return summary
+    }
+
     fun pause(jobId: String) {
+        networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(true)
         stopFlags[jobId]?.set(true)
         activeCoroutines[jobId]?.cancel()
         updateJob(jobId) {
             if (it.status == JobStatus.QUEUED) {
-                it.copy(status = JobStatus.PAUSED, detail = "Paused — tap Resume to continue")
+                it.copy(status = JobStatus.PAUSED, pausedByNetworkLoss = false, detail = "Paused — tap Resume to continue")
             } else it
         }
     }
@@ -155,6 +482,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
             job.copy(
                 tracks = resetTracks,
                 status = JobStatus.QUEUED,
+                pausedByNetworkLoss = false,
                 detail = "Resuming (keeping saved tracks & segments)..."
             )
         }
@@ -162,19 +490,22 @@ class DownloadRepository private constructor(private val appContext: Context) {
     }
 
     fun cancel(jobId: String) {
+        networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(false)
         stopFlags[jobId]?.set(true)
         activeCoroutines[jobId]?.cancel()
         updateJob(jobId) {
             if (it.status == JobStatus.QUEUED || it.status == JobStatus.PAUSED) {
-                it.copy(status = JobStatus.CANCELED, activePhase = "", detail = "Canceled by user")
+                it.copy(status = JobStatus.CANCELED, activePhase = "", pausedByNetworkLoss = false, detail = "Canceled by user")
             } else it
         }
     }
 
-    fun remove(jobId: String) {
+    fun remove(jobId: String, deleteWorkspace: Boolean = true) {
         if (activeCoroutines.containsKey(jobId)) return
-        engine.workspaceDir(jobId).deleteRecursively()
+        if (deleteWorkspace) {
+            engine.workspaceDir(jobId).deleteRecursively()
+        }
         _jobs.value = _jobs.value.filterNot { it.jobId == jobId }
         savePersistedJobs()
     }
@@ -195,7 +526,6 @@ class DownloadRepository private constructor(private val appContext: Context) {
             }
             ContextCompat.startForegroundService(appContext, intent)
         } catch (_: Exception) {
-            // Foreground notification unavailable on restricted context; job still runs cleanly
         }
     }
 
@@ -203,8 +533,10 @@ class DownloadRepository private constructor(private val appContext: Context) {
         val current = _jobs.value.find { it.jobId == jobId } ?: return
         val stopFlag = AtomicBoolean(false)
         val pauseFlag = AtomicBoolean(false)
+        val netPauseFlag = AtomicBoolean(false)
         stopFlags[jobId] = stopFlag
         pauseFlags[jobId] = pauseFlag
+        networkPauseFlags[jobId] = netPauseFlag
 
         val coroutine = scope.launch {
             try {
@@ -215,10 +547,12 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         updateJob(jobId) { existing ->
                             updated.copy(logs = existing.logs)
                         }
+                        val metrics = updated.speedMetricsText()
+                        val notifText = if (metrics.isNotBlank()) "$metrics  •  ${updated.detail}" else updated.detail
                         DownloadForegroundService.updateNotification(
                             appContext,
                             updated.title,
-                            updated.detail,
+                            notifText,
                             updated.progress.toInt()
                         )
                     },
@@ -227,20 +561,31 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     }
                 )
                 updateJob(jobId) { existing -> result.copy(logs = existing.logs) }
+                history.recordJob(result)
             } catch (_: CancellationException) {
                 val paused = pauseFlag.get()
+                val byNet = netPauseFlag.get()
                 updateJob(jobId) { existing ->
                     existing.copy(
                         status = if (paused) JobStatus.PAUSED else JobStatus.CANCELED,
                         activePhase = "",
-                        detail = if (paused) "Paused at ${existing.progress.toInt()}% — tap Resume to continue" else "Canceled"
+                        speedBytesPerSec = 0L,
+                        etaSeconds = 0L,
+                        pausedByNetworkLoss = byNet,
+                        detail = when {
+                            byNet -> "Paused (no internet — will auto-resume when back online)"
+                            paused -> "Paused at ${existing.progress.toInt()}% — tap Resume to continue"
+                            else -> "Canceled"
+                        }
                     )
                 }
+                _jobs.value.find { it.jobId == jobId }?.let { history.recordJob(it) }
                 appendLog(jobId, if (paused) "--- Paused (saved segments kept) ---" else "--- Canceled ---")
             } finally {
                 activeCoroutines.remove(jobId)
                 stopFlags.remove(jobId)
                 pauseFlags.remove(jobId)
+                networkPauseFlags.remove(jobId)
                 savePersistedJobs()
                 val nextQueued = _jobs.value.any { it.status == JobStatus.QUEUED }
                 if (nextQueued) {
@@ -286,6 +631,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 obj.put("status", persistedStatus)
                 obj.put("progress", job.progress.toDouble())
                 obj.put("detail", job.detail)
+                obj.put("downloadedBytes", job.downloadedBytes)
+                obj.put("hasProbedStreams", job.hasProbedStreams)
                 obj.put("outputPath", job.outputPath)
                 obj.put("outputUri", job.outputUri)
                 obj.put("createdAt", job.createdAt)
@@ -298,6 +645,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     to.put("language", t.language)
                     to.put("mediaUrl", t.mediaUrl)
                     to.put("extension", t.extension)
+                    to.put("matchKey", t.matchKey)
                     to.put("status", if (t.hasValidSavedFile()) TrackStatus.COMPLETED.name else TrackStatus.PENDING.name)
                     to.put("progress", if (t.hasValidSavedFile()) 100.0 else t.progress.toDouble())
                     to.put("savedFile", t.savedFile)
@@ -306,7 +654,12 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 obj.put("tracks", tArr)
                 arr.put(obj)
             }
-            stateFile.writeText(arr.toString(2))
+            val tmp = File(stateFile.parentFile, "${stateFile.name}.tmp")
+            tmp.writeText(arr.toString(2))
+            if (!tmp.renameTo(stateFile)) {
+                tmp.copyTo(stateFile, overwrite = true)
+                tmp.delete()
+            }
         } catch (_: Exception) {
         }
     }
@@ -333,6 +686,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                             language = to.optString("language", ""),
                             mediaUrl = to.optString("mediaUrl", ""),
                             extension = to.optString("extension", ""),
+                            matchKey = to.optString("matchKey", ""),
                             status = runCatching { TrackStatus.valueOf(to.optString("status", "PENDING")) }.getOrDefault(TrackStatus.PENDING),
                             progress = to.optDouble("progress", 0.0).toFloat(),
                             savedFile = to.optString("savedFile", "")
@@ -354,6 +708,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     status = runCatching { JobStatus.valueOf(o.optString("status", "PAUSED")) }.getOrDefault(JobStatus.PAUSED),
                     progress = o.optDouble("progress", 0.0).toFloat(),
                     detail = o.optString("detail", "Paused — tap Resume to continue"),
+                    downloadedBytes = o.optLong("downloadedBytes", 0L),
+                    hasProbedStreams = o.optBoolean("hasProbedStreams", false),
                     outputPath = o.optString("outputPath", ""),
                     outputUri = o.optString("outputUri", ""),
                     createdAt = o.optString("createdAt", "")
