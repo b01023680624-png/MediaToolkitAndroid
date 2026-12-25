@@ -1449,6 +1449,7 @@ fun UpdateLinkModal(
 
 @Composable
 fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
+    val context = LocalContext.current
     var confirmClearHistory by remember { mutableStateOf(false) }
 
     if (confirmClearHistory) {
