@@ -70,14 +70,45 @@ data class TrackPresetRules(
                 .map { it.trim().lowercase(Locale.US) }
                 .filter { it.isNotBlank() }
 
+        private val ISO_TO_NAME = mapOf(
+            "en" to "english", "eng" to "english",
+            "ar" to "arabic", "ara" to "arabic",
+            "fr" to "french", "fra" to "french", "fre" to "french",
+            "es" to "spanish", "spa" to "spanish",
+            "de" to "german", "deu" to "german", "ger" to "german",
+            "it" to "italian", "ita" to "italian",
+            "pt" to "portuguese", "por" to "portuguese",
+            "ru" to "russian", "rus" to "russian",
+            "ja" to "japanese", "jpn" to "japanese",
+            "ko" to "korean", "kor" to "korean",
+            "zh" to "chinese", "zho" to "chinese", "chi" to "chinese",
+            "tr" to "turkish", "tur" to "turkish",
+            "hi" to "hindi", "hin" to "hindi"
+        )
+
         private fun matchesAnyToken(track: StreamTrack, tokens: List<String>): Boolean {
             val lang = track.language.trim().lowercase(Locale.US)
             val name = track.name.trim().lowercase(Locale.US)
             val group = track.groupId.trim().lowercase(Locale.US)
             return tokens.any { tok ->
-                (lang.isNotBlank() && (lang == tok || lang.startsWith("$tok-") || lang.startsWith("${tok}_") || lang.startsWith(tok))) ||
+                val langHit = lang.isNotBlank() && (
+                    lang == tok ||
+                        lang.startsWith("$tok-") ||
+                        lang.startsWith("${tok}_") ||
+                        (tok.length == 2 && lang.length == 3 && lang.startsWith(tok))
+                    )
+                if (langHit) return@any true
+
+                if (tok.length <= 3) {
+                    val wordRe = Regex("(^|[^a-z0-9])${Regex.escape(tok)}([^a-z0-9]|$)")
+                    val mappedName = ISO_TO_NAME[tok]
+                    (name.isNotBlank() && (wordRe.containsMatchIn(name) || (mappedName != null && name.contains(mappedName)))) ||
+                        (group.isNotBlank() && (wordRe.containsMatchIn(group) || (mappedName != null && group.contains(mappedName))))
+                } else {
                     (name.isNotBlank() && name.contains(tok)) ||
-                    (group.isNotBlank() && group.contains(tok))
+                        (group.isNotBlank() && group.contains(tok)) ||
+                        (lang.isNotBlank() && ISO_TO_NAME[lang.substringBefore("-").substringBefore("_")] == tok)
+                }
             }
         }
     }
