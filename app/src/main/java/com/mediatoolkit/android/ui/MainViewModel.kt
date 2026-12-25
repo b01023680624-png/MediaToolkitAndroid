@@ -2,23 +2,32 @@ package com.mediatoolkit.android.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mediatoolkit.android.BuildConfig
 import com.mediatoolkit.android.core.AppUpdateInfo
 import com.mediatoolkit.android.core.AppUpdater
+import com.mediatoolkit.android.core.BatchCommandSplitter
 import com.mediatoolkit.android.core.CommandParser
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.DownloadRepository
 import com.mediatoolkit.android.core.DuplicateMatch
+import com.mediatoolkit.android.core.LibraryMediaItem
+import com.mediatoolkit.android.core.LogSharer
+import com.mediatoolkit.android.core.MediaLibraryManager
 import com.mediatoolkit.android.core.NativeToolStatus
 import com.mediatoolkit.android.core.StreamProbeResult
 import com.mediatoolkit.android.core.StreamTrack
+import com.mediatoolkit.android.core.TrackPresetRules
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class UpdateDialogState(
     val visible: Boolean = false,
@@ -32,6 +41,36 @@ data class UpdateDialogState(
     val error: String = ""
 )
 
+data class SendLogDialogState(
+    val visible: Boolean = false,
+    val title: String = "",
+    val reportText: String = "",
+    val uploading: Boolean = false,
+    val uploadedUrl: String = "",
+    val error: String = ""
+)
+
+data class BatchImportState(
+    val running: Boolean = false,
+    val total: Int = 0,
+    val processed: Int = 0,
+    val added: Int = 0,
+    val skippedDuplicates: Int = 0,
+    val failed: Int = 0,
+    val statusLine: String = "",
+    val summaryDone: Boolean = false
+)
+
+data class ToolsUiState(
+    val running: Boolean = false,
+    val activeTool: String = "",
+    val statusMessage: String = "",
+    val isError: Boolean = false,
+    val logs: List<String> = emptyList(),
+    val lastOutputPath: String = "",
+    val lastOutputUri: String = ""
+)
+
 data class DownloaderUiState(
     val sourceInput: String = "",
     val saveName: String = "",
@@ -39,7 +78,7 @@ data class DownloaderUiState(
     val autoMux: Boolean = true,
     val keysText: String = "",
     val headersText: String = "",
-    val threadCount: Int = 6,
+    val threadCount: Int = 8,
     val retryCount: Int = 3,
     val isProbing: Boolean = false,
     val statusMessage: String = "",
@@ -54,6 +93,9 @@ data class DownloaderUiState(
     val pendingAutoStart: Boolean = true,
     val historyCount: Int = 0,
     val autoReconnect: Boolean = true,
+    val wifiOnlyMode: Boolean = false,
+    val maxConcurrentJobs: Int = 1,
+    val presetRules: TrackPresetRules = TrackPresetRules(),
     val darkTheme: Boolean = true,
     val toolStatuses: List<NativeToolStatus> = emptyList()
 )
@@ -67,10 +109,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _ui = MutableStateFlow(
         DownloaderUiState(
             muxFormat = prefs.getString("mux_format", "mp4") ?: "mp4",
-            threadCount = prefs.getInt("thread_count", 6),
-            retryCount = prefs.getInt("retry_count", 3),
+            threadCount = prefs.getInt("thread_count", 8).coerceIn(1, 16),
+            retryCount = prefs.getInt("retry_count", 3).coerceIn(0, 15),
             darkTheme = prefs.getBoolean("dark_theme", true),
             autoReconnect = repo.autoReconnectEnabled,
+            wifiOnlyMode = repo.wifiOnlyMode,
+            maxConcurrentJobs = repo.maxConcurrentJobs,
+            presetRules = TrackPresetRules(
+                maxVideoHeight = prefs.getInt("preset_max_height", 0),
+                audioOnly = prefs.getBoolean("preset_audio_only", false),
+                preferredAudioLangs = prefs.getString("preset_audio_langs", "").orEmpty(),
+                preferredSubLangs = prefs.getString("preset_sub_langs", "").orEmpty()
+            ),
             historyCount = repo.history.count()
         )
     )
@@ -79,8 +129,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateState = MutableStateFlow(UpdateDialogState())
     val updateState: StateFlow<UpdateDialogState> = _updateState.asStateFlow()
 
+    private val _sendLogState = MutableStateFlow(SendLogDialogState())
+    val sendLogState: StateFlow<SendLogDialogState> = _sendLogState.asStateFlow()
+
+    private val _libraryItems = MutableStateFlow<List<LibraryMediaItem>>(emptyList())
+    val libraryItems: StateFlow<List<LibraryMediaItem>> = _libraryItems.asStateFlow()
+
+    private val _libraryLoading = MutableStateFlow(false)
+    val libraryLoading: StateFlow<Boolean> = _libraryLoading.asStateFlow()
+
+    private val _batchState = MutableStateFlow(BatchImportState())
+    val batchState: StateFlow<BatchImportState> = _batchState.asStateFlow()
+    private var batchJob: Job? = null
+
+    private val _toolsState = MutableStateFlow(ToolsUiState())
+    val toolsState: StateFlow<ToolsUiState> = _toolsState.asStateFlow()
+    private var activeToolJob: Job? = null
+    private val toolCancelFlag = AtomicBoolean(false)
+
     init {
         refreshToolStatuses()
+        refreshLibrary()
     }
 
     fun refreshToolStatuses() {
@@ -89,6 +158,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _ui.value = _ui.value.copy(toolStatuses = statuses)
         }
     }
+
+    // ── #8 Built-in Library Tab ──────────────────────────────────────────────────
+
+    fun refreshLibrary() {
+        viewModelScope.launch {
+            _libraryLoading.value = true
+            _libraryItems.value = MediaLibraryManager.listMediaFiles(getApplication())
+            _libraryLoading.value = false
+        }
+    }
+
+    fun renameLibraryItem(item: LibraryMediaItem, newName: String, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = MediaLibraryManager.renameMedia(getApplication(), item, newName)
+            if (ok) refreshLibrary()
+            onDone(ok)
+        }
+    }
+
+    fun deleteLibraryItem(item: LibraryMediaItem, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = MediaLibraryManager.deleteMedia(getApplication(), item)
+            if (ok) refreshLibrary()
+            onDone(ok)
+        }
+    }
+
+    // ── Downloader Form & Duplicate Check ────────────────────────────────────────
 
     fun refreshDuplicateWarning() {
         val st = _ui.value
@@ -169,6 +266,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = _ui.value.copy(autoReconnect = enabled)
     }
 
+    fun toggleWifiOnly(enabled: Boolean) {
+        repo.wifiOnlyMode = enabled
+        _ui.value = _ui.value.copy(wifiOnlyMode = enabled)
+    }
+
+    fun updateMaxConcurrentJobs(count: Int) {
+        val clamped = count.coerceIn(1, 3)
+        repo.maxConcurrentJobs = clamped
+        _ui.value = _ui.value.copy(maxConcurrentJobs = clamped)
+    }
+
+    fun updatePresetRules(rules: TrackPresetRules) {
+        _ui.value = _ui.value.copy(presetRules = rules)
+        prefs.edit()
+            .putInt("preset_max_height", rules.maxVideoHeight)
+            .putBoolean("preset_audio_only", rules.audioOnly)
+            .putString("preset_audio_langs", rules.preferredAudioLangs)
+            .putString("preset_sub_langs", rules.preferredSubLangs)
+            .apply()
+    }
+
+    fun applyPresetToCurrentStreams() {
+        val probed = _ui.value.probed ?: return
+        val (vidIdx, audSet, subSet) = _ui.value.presetRules.applyTo(probed)
+        _ui.value = _ui.value.copy(
+            selectedVideoIndex = vidIdx,
+            selectedAudioIndices = audSet,
+            selectedSubIndices = subSet,
+            statusMessage = "Applied preset: ${_ui.value.presetRules.summary()}",
+            isStatusError = false
+        )
+    }
+
     fun clearDownloadHistory() {
         repo.history.clear()
         refreshDuplicateWarning()
@@ -210,13 +340,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val res = repo.fetcher.probeStreams(url, headers)
-                val firstTrack = res.videos.firstOrNull() ?: res.audios.firstOrNull() ?: res.subtitles.firstOrNull()
+                val rules = _ui.value.presetRules
+                val hasCustomPreset = rules.maxVideoHeight > 0 || rules.audioOnly ||
+                    rules.preferredAudioLangs.isNotBlank() || rules.preferredSubLangs.isNotBlank()
+                val (vidIdx, audSet, subSet) = if (hasCustomPreset) {
+                    rules.applyTo(res)
+                } else {
+                    Triple(
+                        if (res.videos.isNotEmpty()) 0 else -1,
+                        if (res.audios.isNotEmpty()) setOf(0) else emptySet(),
+                        res.subtitles.indices.toSet()
+                    )
+                }
+                val firstTrack = res.videos.getOrNull(vidIdx)
+                    ?: res.videos.firstOrNull()
+                    ?: res.audios.firstOrNull()
+                    ?: res.subtitles.firstOrNull()
                 _ui.value = _ui.value.copy(
                     isProbing = false,
                     probed = res,
-                    selectedVideoIndex = if (res.videos.isNotEmpty()) 0 else -1,
-                    selectedAudioIndices = if (res.audios.isNotEmpty()) setOf(0) else emptySet(),
-                    selectedSubIndices = res.subtitles.indices.toSet(),
+                    selectedVideoIndex = vidIdx,
+                    selectedAudioIndices = audSet,
+                    selectedSubIndices = subSet,
                     inspectedTrack = firstTrack,
                     statusMessage = "Loaded ${res.manifestType}: ${res.videos.size} video(s), ${res.audios.size} audio(s), ${res.subtitles.size} subtitle(s).",
                     isStatusError = false
@@ -327,6 +472,239 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissDuplicateConfirm() {
         _ui.value = _ui.value.copy(pendingDuplicateConfirm = null)
+    }
+
+    // ── #7 Batch / Multi-Episode Import ──────────────────────────────────────────
+
+    fun resetBatchState() {
+        batchJob?.cancel()
+        _batchState.value = BatchImportState()
+    }
+
+    fun runBatchImport(
+        rawInput: String,
+        titlePrefix: String,
+        startNumber: Int,
+        rules: TrackPresetRules,
+        skipDuplicates: Boolean,
+        autoStart: Boolean
+    ) {
+        val entries = BatchCommandSplitter.splitBatchInput(rawInput)
+        if (entries.isEmpty()) {
+            _batchState.value = BatchImportState(statusLine = "No valid URLs or commands detected.")
+            return
+        }
+        updatePresetRules(rules)
+        batchJob?.cancel()
+        batchJob = viewModelScope.launch {
+            var added = 0
+            var skipped = 0
+            var failed = 0
+            val defaultState = _ui.value
+
+            _batchState.value = BatchImportState(
+                running = true,
+                total = entries.size,
+                statusLine = "Starting batch import of ${entries.size} item(s)..."
+            )
+
+            entries.forEachIndexed { idx, entry ->
+                val epNum = startNumber + idx
+                val parsed = CommandParser.parsePastedCommand(entry)
+                val url = parsed.url
+                val fallbackName = if (titlePrefix.isNotBlank()) {
+                    "$titlePrefix${String.format("%02d", epNum)}"
+                } else {
+                    "Episode_${String.format("%02d", epNum)}"
+                }
+                val saveName = parsed.saveName.ifBlank { fallbackName }
+                val muxFmt = parsed.muxFormat.ifBlank { defaultState.muxFormat }
+
+                _batchState.value = _batchState.value.copy(
+                    processed = idx,
+                    statusLine = "[${idx + 1}/${entries.size}] Probing $saveName..."
+                )
+
+                if (skipDuplicates && repo.findDuplicate(url, saveName, muxFmt) != null) {
+                    skipped++
+                    _batchState.value = _batchState.value.copy(
+                        processed = idx + 1,
+                        skippedDuplicates = skipped,
+                        statusLine = "[${idx + 1}/${entries.size}] Skipped duplicate: $saveName"
+                    )
+                    return@forEachIndexed
+                }
+
+                try {
+                    val probed = repo.fetcher.probeStreams(url, parsed.headers)
+                    val (vidIdx, audSet, subSet) = rules.applyTo(probed)
+                    val selVid = if (vidIdx >= 0) probed.videos.getOrNull(vidIdx) else null
+                    val selAuds = audSet.sorted().mapNotNull { probed.audios.getOrNull(it) }
+                    val selSubs = subSet.sorted().mapNotNull { probed.subtitles.getOrNull(it) }
+
+                    repo.enqueue(
+                        sourceUrl = url,
+                        headers = parsed.headers,
+                        keys = parsed.keys,
+                        saveName = saveName,
+                        muxFormat = muxFmt,
+                        autoMux = defaultState.autoMux,
+                        threadCount = parsed.threadCount ?: defaultState.threadCount,
+                        retryCount = parsed.retryCount ?: defaultState.retryCount,
+                        probed = probed,
+                        selectedVideo = selVid,
+                        selectedAudios = selAuds,
+                        selectedSubtitles = selSubs,
+                        autoStart = autoStart
+                    )
+                    added++
+                } catch (_: Exception) {
+                    failed++
+                }
+
+                _batchState.value = _batchState.value.copy(
+                    processed = idx + 1,
+                    added = added,
+                    skippedDuplicates = skipped,
+                    failed = failed
+                )
+            }
+
+            _ui.value = _ui.value.copy(historyCount = repo.history.count())
+            _batchState.value = _batchState.value.copy(
+                running = false,
+                summaryDone = true,
+                statusLine = "Done! Queued $added • Skipped $skipped duplicate(s) • Failed $failed"
+            )
+        }
+    }
+
+    // ── #5 Standalone FFmpeg & mp4decrypt Tools Tab ──────────────────────────────
+
+    private fun launchTool(title: String, block: suspend ((String) -> Unit, () -> Boolean) -> com.mediatoolkit.android.core.ToolRunResult) {
+        if (_toolsState.value.running) return
+        toolCancelFlag.set(false)
+        _toolsState.value = ToolsUiState(
+            running = true,
+            activeTool = title,
+            statusMessage = "Running $title...",
+            logs = listOf("--- Starting $title ---")
+        )
+        activeToolJob = viewModelScope.launch {
+            val result = block(
+                { line ->
+                    val nextLogs = (_toolsState.value.logs + line).takeLast(300)
+                    _toolsState.value = _toolsState.value.copy(logs = nextLogs)
+                },
+                { toolCancelFlag.get() }
+            )
+            _toolsState.value = _toolsState.value.copy(
+                running = false,
+                statusMessage = result.message,
+                isError = !result.success,
+                lastOutputPath = result.outputPath,
+                lastOutputUri = result.outputUri
+            )
+            if (result.success && result.outputPath.isNotBlank()) {
+                refreshLibrary()
+            }
+        }
+    }
+
+    fun cancelActiveTool() {
+        toolCancelFlag.set(true)
+        activeToolJob?.cancel()
+        _toolsState.value = _toolsState.value.copy(running = false, statusMessage = "Canceled.", isError = true)
+    }
+
+    fun clearToolLogs() {
+        _toolsState.value = _toolsState.value.copy(logs = emptyList(), statusMessage = "", isError = false)
+    }
+
+    fun runToolRemux(videoUri: Uri, audioUri: Uri?, subUri: Uri?, outputName: String, format: String) {
+        launchTool("Remux ($format)") { onLog, isCanceled ->
+            repo.toolsRunner.runRemux(videoUri, audioUri, subUri, outputName, format, onLog, isCanceled)
+        }
+    }
+
+    fun runToolTrim(inputUri: Uri, startTime: String, endTime: String, reencode: Boolean, outputName: String) {
+        launchTool("Trim / Cut") { onLog, isCanceled ->
+            repo.toolsRunner.runTrim(inputUri, startTime, endTime, reencode, outputName, onLog, isCanceled)
+        }
+    }
+
+    fun runToolExtractAudio(inputUri: Uri, mode: String, outputName: String) {
+        launchTool("Extract Audio") { onLog, isCanceled ->
+            repo.toolsRunner.runExtractAudio(inputUri, mode, outputName, onLog, isCanceled)
+        }
+    }
+
+    fun runToolCompress(inputUri: Uri, preset: String, outputName: String) {
+        launchTool("Compress Video") { onLog, isCanceled ->
+            repo.toolsRunner.runCompress(inputUri, preset, outputName, onLog, isCanceled)
+        }
+    }
+
+    fun runToolDecrypt(inputUri: Uri, keysText: String, outputName: String) {
+        launchTool("mp4decrypt") { onLog, isCanceled ->
+            repo.toolsRunner.runLocalDecrypt(inputUri, keysText, outputName, onLog, isCanceled)
+        }
+    }
+
+    fun runToolInspect(inputUri: Uri) {
+        launchTool("Inspect Media") { onLog, isCanceled ->
+            repo.toolsRunner.runInspect(inputUri, onLog, isCanceled)
+        }
+    }
+
+    // ── #2 One-Tap Redacted Send Log ─────────────────────────────────────────────
+
+    private fun deviceSummary(): String =
+        "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})"
+
+    fun openSendJobLog(job: DownloadJobState) {
+        val report = LogSharer.buildJobDiagnosticReport(job, BuildConfig.VERSION_NAME, deviceSummary())
+        _sendLogState.value = SendLogDialogState(
+            visible = true,
+            title = "Send Log — ${job.title}",
+            reportText = report
+        )
+    }
+
+    fun openSendToolsLog() {
+        val ts = _toolsState.value
+        val report = LogSharer.buildToolsDiagnosticReport(
+            ts.activeTool.ifBlank { "FFmpeg / mp4decrypt Tool" },
+            ts.logs,
+            BuildConfig.VERSION_NAME,
+            deviceSummary()
+        )
+        _sendLogState.value = SendLogDialogState(
+            visible = true,
+            title = "Send Tools Log",
+            reportText = report
+        )
+    }
+
+    fun uploadCurrentLog() {
+        val text = _sendLogState.value.reportText
+        if (text.isBlank()) return
+        _sendLogState.value = _sendLogState.value.copy(uploading = true, error = "", uploadedUrl = "")
+        viewModelScope.launch {
+            try {
+                val url = LogSharer.uploadLog(text)
+                _sendLogState.value = _sendLogState.value.copy(uploading = false, uploadedUrl = url)
+            } catch (e: Exception) {
+                _sendLogState.value = _sendLogState.value.copy(
+                    uploading = false,
+                    error = e.message ?: "Upload failed"
+                )
+            }
+        }
+    }
+
+    fun closeSendLogDialog() {
+        _sendLogState.value = SendLogDialogState(visible = false)
     }
 
     // ── #10 In-App APK Updater ───────────────────────────────────────────────────

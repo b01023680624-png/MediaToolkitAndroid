@@ -2,6 +2,8 @@ package com.mediatoolkit.android.core
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.w3c.dom.Element
@@ -472,11 +474,29 @@ object ManifestParser {
 }
 
 class ManifestFetcher {
+    private val sharedDispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 24
+    }
+
+    private val sharedPool = ConnectionPool(24, 2, TimeUnit.MINUTES)
+
     val client: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(sharedDispatcher)
+        .connectionPool(sharedPool)
         .followRedirects(true)
         .followSslRedirects(true)
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .build()
+
+    // Dedicated segment client sharing the same connection pool & dispatcher, with tighter stall timeouts
+    // so VPN/TCP resets fail fast and retry immediately instead of hanging a worker thread.
+    val segmentClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(55, TimeUnit.SECONDS)
         .build()
 
     suspend fun fetchText(url: String, headers: Map<String, String>): Pair<String, String> =

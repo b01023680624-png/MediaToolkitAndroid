@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -28,6 +30,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
@@ -37,14 +41,19 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -108,7 +117,9 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsState()
     val jobs by viewModel.jobs.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    val sendLogState by viewModel.sendLogState.collectAsState()
     var currentTab by remember { mutableIntStateOf(0) }
+    var showBatchModal by remember { mutableStateOf(false) }
     val activeCount = jobs.count { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
 
     MediaToolkitTheme(darkTheme = ui.darkTheme) {
@@ -143,7 +154,7 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
                         selected = currentTab == 0,
                         onClick = { currentTab = 0 },
                         icon = { Icon(Icons.Default.Download, contentDescription = "Download") },
-                        label = { Text("Download") }
+                        label = { Text("Download", fontSize = 10.sp) }
                     )
                     NavigationBarItem(
                         selected = currentTab == 1,
@@ -157,13 +168,25 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
                                 Icon(Icons.Default.List, contentDescription = "Queue")
                             }
                         },
-                        label = { Text("Queue") }
+                        label = { Text("Queue", fontSize = 10.sp) }
                     )
                     NavigationBarItem(
                         selected = currentTab == 2,
                         onClick = { currentTab = 2 },
+                        icon = { Icon(Icons.Default.VideoLibrary, contentDescription = "Library") },
+                        label = { Text("Library", fontSize = 10.sp) }
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == 3,
+                        onClick = { currentTab = 3 },
+                        icon = { Icon(Icons.Default.Build, contentDescription = "Tools") },
+                        label = { Text("Tools", fontSize = 10.sp) }
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == 4,
+                        onClick = { currentTab = 4 },
                         icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                        label = { Text("Settings") }
+                        label = { Text("Settings", fontSize = 10.sp) }
                     )
                 }
             }
@@ -177,10 +200,13 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
                     0 -> DownloadScreen(
                         ui = ui,
                         viewModel = viewModel,
-                        onOpenQueue = { currentTab = 1 }
+                        onOpenQueue = { currentTab = 1 },
+                        onOpenBatch = { showBatchModal = true }
                     )
                     1 -> QueueScreen(jobs = jobs, viewModel = viewModel)
-                    2 -> SettingsScreen(ui = ui, viewModel = viewModel)
+                    2 -> LibraryScreen(viewModel = viewModel)
+                    3 -> ToolsScreen(viewModel = viewModel)
+                    4 -> SettingsScreen(ui = ui, viewModel = viewModel)
                 }
             }
         }
@@ -190,6 +216,24 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
             UpdateAppDialog(
                 state = updateState,
                 viewModel = viewModel
+            )
+        }
+
+        // #7 Batch / Multi-Episode Import Modal
+        if (showBatchModal) {
+            BatchImportModal(
+                viewModel = viewModel,
+                onDismiss = { showBatchModal = false },
+                onOpenQueue = { currentTab = 1 }
+            )
+        }
+
+        // #2 One-Tap Redacted Send Log Dialog
+        if (sendLogState.visible) {
+            SendLogDialog(
+                state = sendLogState,
+                onUpload = { viewModel.uploadCurrentLog() },
+                onDismiss = { viewModel.closeSendLogDialog() }
             )
         }
     }
@@ -284,11 +328,13 @@ fun UpdateAppDialog(state: UpdateDialogState, viewModel: MainViewModel) {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloadScreen(
     ui: DownloaderUiState,
     viewModel: MainViewModel,
-    onOpenQueue: () -> Unit
+    onOpenQueue: () -> Unit,
+    onOpenBatch: () -> Unit
 ) {
     val context = LocalContext.current
     var showAdvanced by remember { mutableStateOf(false) }
@@ -350,9 +396,10 @@ fun DownloadScreen(
                 maxLines = 4
             )
             Spacer(Modifier.height(8.dp))
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedButton(
                     onClick = {
@@ -370,7 +417,11 @@ fun DownloadScreen(
                     Spacer(Modifier.width(4.dp))
                     Text("Clear")
                 }
-                Spacer(Modifier.weight(1f))
+                OutlinedButton(onClick = onOpenBatch) {
+                    Icon(Icons.Default.PlaylistAdd, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Batch")
+                }
                 Button(
                     onClick = { viewModel.loadStreams() },
                     enabled = !ui.isProbing
@@ -586,15 +637,23 @@ fun StreamPickerCard(
             shape = RoundedCornerShape(8.dp),
             color = MaterialTheme.colorScheme.primaryContainer
         ) {
-            Text(
-                text = "Selected — Video: $vidLabel  |  Audio: ${ui.selectedAudioIndices.size}/${probe.audios.size}  |  Subtitles: ${ui.selectedSubIndices.size}/${probe.subtitles.size}",
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(10.dp),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Selected — Video: $vidLabel  |  Audio: ${ui.selectedAudioIndices.size}/${probe.audios.size}  |  Subtitles: ${ui.selectedSubIndices.size}/${probe.subtitles.size}",
+                    modifier = Modifier.weight(1f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                TextButton(onClick = { viewModel.applyPresetToCurrentStreams() }) {
+                    Text("Apply Preset", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
         }
 
         Spacer(Modifier.height(8.dp))
@@ -834,170 +893,235 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
         return
     }
 
-    LazyColumn(
+    val hasActiveOrQueued = jobs.any { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
+    val hasPaused = jobs.any { it.status == JobStatus.PAUSED }
+    val hasFailed = jobs.any { it.status == JobStatus.FAILED || it.status == JobStatus.CANCELED }
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        items(jobs, key = { it.jobId }) { job ->
-            var showLogs by remember(job.jobId) { mutableStateOf(false) }
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(12.dp)
+        // #4 Bulk Queue Actions Bar
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(
+                onClick = { viewModel.repo.pauseAll() },
+                enabled = hasActiveOrQueued
             ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            job.title,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatusChip(job.status, job.activePhase)
-                    }
+                Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Pause All", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = { viewModel.repo.resumeAll() },
+                enabled = hasPaused
+            ) {
+                Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Resume All", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = { viewModel.repo.retryAllFailed() },
+                enabled = hasFailed
+            ) {
+                Icon(Icons.Default.Refresh, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Retry Failed", fontSize = 12.sp)
+            }
+        }
 
-                    LinearProgressIndicator(
-                        progress = { (job.progress / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                    )
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(jobs, key = { it.jobId }) { job ->
+                var showLogs by remember(job.jobId) { mutableStateOf(false) }
 
-                    // #7 Live Speed • Downloaded Size • ETA
-                    val metrics = job.speedMetricsText()
-                    if (metrics.isNotBlank()) {
-                        Text(
-                            text = metrics,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                    }
-
-                    Text(
-                        job.trackSummaryText(),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    Text(
-                        job.detail,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
-                            OutlinedButton(onClick = {
-                                if (job.isCriticalPhase) criticalPrompt = job to "pause"
-                                else viewModel.repo.pause(job.jobId)
-                            }) {
-                                Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Pause")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    if (job.isCriticalPhase) criticalPrompt = job to "cancel"
-                                    else viewModel.repo.cancel(job.jobId)
-                                },
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                            ) {
-                                Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Cancel")
-                            }
-                        } else if (job.status in listOf(JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)) {
-                            Button(
-                                onClick = { viewModel.repo.resume(job.jobId) },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                            ) {
-                                Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Resume")
-                            }
-                            OutlinedButton(onClick = { editTracksJob = job }) {
-                                Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Edit Tracks")
-                            }
-                            OutlinedButton(onClick = { updateLinkJob = job }) {
-                                Icon(Icons.Default.Link, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Update Link")
-                            }
-                            OutlinedButton(
-                                onClick = { removePromptJob = job },
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                            ) {
-                                Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Remove")
-                            }
-                        } else if (job.status == JobStatus.COMPLETED) {
-                            if (job.outputUri.isNotBlank()) {
-                                Button(onClick = {
-                                    try {
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(Uri.parse(job.outputUri), "video/*")
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(intent, "Play Video"))
-                                    } catch (_: Exception) {
-                                        Toast.makeText(context, "Saved at ${job.outputPath}", Toast.LENGTH_LONG).show()
-                                    }
-                                }) {
-                                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Play")
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                job.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (job.status == JobStatus.QUEUED || job.status == JobStatus.PAUSED) {
+                                IconButton(
+                                    onClick = { viewModel.repo.moveJob(job.jobId, -1) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(
+                                    onClick = { viewModel.repo.moveJob(job.jobId, 1) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move Down", modifier = Modifier.size(18.dp))
                                 }
                             }
-                            OutlinedButton(onClick = { viewModel.repo.remove(job.jobId, deleteWorkspace = true) }) {
-                                Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Remove")
-                            }
+                            StatusChip(job.status, job.activePhase)
                         }
 
-                        TextButton(onClick = { showLogs = !showLogs }) {
-                            Text(if (showLogs) "Hide Logs" else "Logs (${job.logs.size})")
-                        }
-                    }
+                        LinearProgressIndicator(
+                            progress = { (job.progress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                        )
 
-                    if (showLogs) {
-                        HorizontalDivider()
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            TextButton(onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("MediaToolkit Log", job.logs.joinToString("\n")))
-                                Toast.makeText(context, "Copied job log to clipboard", Toast.LENGTH_SHORT).show()
-                            }) {
-                                Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Copy Log", fontSize = 12.sp)
-                            }
-                        }
-                        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.background) {
+                        // #7 Live Speed • Downloaded Size • ETA
+                        val metrics = job.speedMetricsText()
+                        if (metrics.isNotBlank()) {
                             Text(
-                                text = job.logs.takeLast(40).joinToString("\n").ifBlank { "(No log lines yet)" },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(10.dp),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp
+                                text = metrics,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.secondary
                             )
+                        }
+
+                        Text(
+                            job.trackSummaryText(),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        Text(
+                            job.detail,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
+                                OutlinedButton(onClick = {
+                                    if (job.isCriticalPhase) criticalPrompt = job to "pause"
+                                    else viewModel.repo.pause(job.jobId)
+                                }) {
+                                    Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Pause")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (job.isCriticalPhase) criticalPrompt = job to "cancel"
+                                        else viewModel.repo.cancel(job.jobId)
+                                    },
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                ) {
+                                    Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Cancel")
+                                }
+                            } else if (job.status in listOf(JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)) {
+                                Button(
+                                    onClick = { viewModel.repo.resume(job.jobId) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Resume")
+                                }
+                                OutlinedButton(onClick = { editTracksJob = job }) {
+                                    Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Edit Tracks")
+                                }
+                                OutlinedButton(onClick = { updateLinkJob = job }) {
+                                    Icon(Icons.Default.Link, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Update Link")
+                                }
+                                OutlinedButton(
+                                    onClick = { removePromptJob = job },
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                ) {
+                                    Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Remove")
+                                }
+                            } else if (job.status == JobStatus.COMPLETED) {
+                                if (job.outputUri.isNotBlank()) {
+                                    Button(onClick = {
+                                        try {
+                                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(Uri.parse(job.outputUri), "video/*")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Play Video"))
+                                        } catch (_: Exception) {
+                                            Toast.makeText(context, "Saved at ${job.outputPath}", Toast.LENGTH_LONG).show()
+                                        }
+                                    }) {
+                                        Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Play")
+                                    }
+                                }
+                                OutlinedButton(onClick = { viewModel.repo.remove(job.jobId, deleteWorkspace = true) }) {
+                                    Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Remove")
+                                }
+                            }
+
+                            TextButton(onClick = { showLogs = !showLogs }) {
+                                Text(if (showLogs) "Hide Logs" else "Logs (${job.logs.size})")
+                            }
+                            TextButton(onClick = { viewModel.openSendJobLog(job) }) {
+                                Icon(Icons.Default.Send, null, Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Send Log")
+                            }
+                        }
+
+                        if (showLogs) {
+                            HorizontalDivider()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(onClick = { viewModel.openSendJobLog(job) }) {
+                                    Icon(Icons.Default.Send, null, Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Upload / Share", fontSize = 12.sp)
+                                }
+                                TextButton(onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("MediaToolkit Log", job.logs.joinToString("\n")))
+                                    Toast.makeText(context, "Copied job log to clipboard", Toast.LENGTH_SHORT).show()
+                                }) {
+                                    Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy Log", fontSize = 12.sp)
+                                }
+                            }
+                            Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.background) {
+                                Text(
+                                    text = job.logs.takeLast(40).joinToString("\n").ifBlank { "(No log lines yet)" },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -1411,7 +1535,28 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
             }
         }
 
-        SectionCard(title = "Downloader Safety & Preferences") {
+        SectionCard(title = "Downloader Safety, Queue & Network") {
+            val pm = remember { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }
+            val isUnrestricted = remember(ui.autoReconnect, ui.wifiOnlyMode) {
+                try { pm?.isIgnoringBatteryOptimizations(context.packageName) == true } catch (_: Exception) { false }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Wi-Fi Only Mode", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Auto-pause downloads on mobile data and resume automatically on Wi-Fi",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = ui.wifiOnlyMode, onCheckedChange = { viewModel.toggleWifiOnly(it) })
+            }
+            Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1426,6 +1571,44 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                     )
                 }
                 Switch(checked = ui.autoReconnect, onCheckedChange = { viewModel.toggleAutoReconnect(it) })
+            }
+            Spacer(Modifier.height(10.dp))
+            // #1 Battery Optimization Exemption Helper for Long Background Downloads
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (isUnrestricted) "Background Battery: Unrestricted ✓" else "Background Battery: Optimized",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isUnrestricted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        if (isUnrestricted) "Android won't throttle 1-hour+ downloads while screen is off."
+                        else "Allow Unrestricted battery so Android doesn't kill long background downloads.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = {
+                    try {
+                        context.startActivity(
+                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "Open App Info → Battery → Unrestricted", Toast.LENGTH_LONG).show()
+                    }
+                }) {
+                    Icon(Icons.Default.BatteryChargingFull, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Battery")
+                }
             }
             Spacer(Modifier.height(10.dp))
             Row(
@@ -1460,7 +1643,14 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
             Spacer(Modifier.height(10.dp))
             Text("Default Download Folder: Downloads/MediaToolkit/", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))
-            Text("Parallel Download Threads: ${ui.threadCount}", fontSize = 13.sp)
+            Text("Simultaneous Queue Downloads: ${ui.maxConcurrentJobs}", fontSize = 13.sp)
+            Slider(
+                value = ui.maxConcurrentJobs.toFloat(),
+                onValueChange = { viewModel.updateMaxConcurrentJobs(it.toInt()) },
+                valueRange = 1f..3f,
+                steps = 1
+            )
+            Text("Parallel Segment Threads: ${ui.threadCount}", fontSize = 13.sp)
             Slider(
                 value = ui.threadCount.toFloat(),
                 onValueChange = { viewModel.updateThreadCount(it.toInt()) },
@@ -1475,11 +1665,25 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                 steps = 9
             )
         }
+
+        // #7 Default Auto-Select Track Preset Card
+        SectionCard(title = "Default Auto-Select Track Preset") {
+            Text(
+                "Used automatically for Batch Import and whenever you tap 'Apply Preset' in the Stream Picker.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            PresetRulesEditor(
+                rules = ui.presetRules,
+                onChange = { viewModel.updatePresetRules(it) }
+            )
+        }
     }
 }
 
 @Composable
-private fun SectionCard(
+internal fun SectionCard(
     title: String,
     content: @Composable () -> Unit
 ) {

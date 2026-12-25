@@ -32,6 +32,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
     val fetcher = ManifestFetcher()
     val nativeTools = NativeTools(appContext)
     val engine = DownloadEngine(appContext, fetcher, nativeTools)
+    val toolsRunner = MediaToolsRunner(appContext, nativeTools, engine)
     val history = DownloadHistory(File(appContext.filesDir, "download_history.json"))
 
     private val prefs = appContext.getSharedPreferences("mediatoolkit_prefs", Context.MODE_PRIVATE)
@@ -53,12 +54,66 @@ class DownloadRepository private constructor(private val appContext: Context) {
             prefs.edit().putBoolean("auto_reconnect", value).apply()
         }
 
+    @Volatile
+    var wifiOnlyMode: Boolean = prefs.getBoolean("wifi_only_mode", false)
+        set(value) {
+            field = value
+            prefs.edit().putBoolean("wifi_only_mode", value).apply()
+            if (value && !isOnUnmeteredWifi()) {
+                pauseRunningForNetwork("Wi-Fi Only mode enabled on mobile data — auto-pausing...")
+            } else if (!value) {
+                resumeNetworkPausedJobs("Wi-Fi Only mode disabled — resuming downloads ✓")
+                scheduleNext()
+            }
+        }
+
+    @Volatile
+    var maxConcurrentJobs: Int = prefs.getInt("max_concurrent_jobs", 1).coerceIn(1, 3)
+        set(value) {
+            val clamped = value.coerceIn(1, 3)
+            field = clamped
+            prefs.edit().putInt("max_concurrent_jobs", clamped).apply()
+            scheduleNext()
+        }
+
     init {
         loadPersistedJobs()
         for (j in _jobs.value) {
             history.recordJob(j)
         }
         registerNetworkCallback()
+    }
+
+    fun isOnUnmeteredWifi(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun pauseRunningForNetwork(reasonLog: String) {
+        val running = _jobs.value.filter { it.status == JobStatus.RUNNING && !it.isCriticalPhase }
+        for (job in running) {
+            networkPauseFlags[job.jobId]?.set(true)
+            pauseFlags[job.jobId]?.set(true)
+            stopFlags[job.jobId]?.set(true)
+            activeCoroutines[job.jobId]?.cancel()
+            appendLog(job.jobId, reasonLog)
+        }
+    }
+
+    private fun resumeNetworkPausedJobs(reasonLog: String) {
+        val toResume = _jobs.value.filter { it.status == JobStatus.PAUSED && it.pausedByNetworkLoss }
+        for (job in toResume) {
+            appendLog(job.jobId, reasonLog)
+            resume(job.jobId)
+        }
     }
 
     private fun registerNetworkCallback() {
@@ -69,24 +124,28 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 .build()
             cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
-                    if (!autoReconnectEnabled) return
-                    // Pause any actively downloading (non-critical) jobs so they resume cleanly when back online!
-                    val running = _jobs.value.filter { it.status == JobStatus.RUNNING && !it.isCriticalPhase }
-                    for (job in running) {
-                        networkPauseFlags[job.jobId]?.set(true)
-                        pauseFlags[job.jobId]?.set(true)
-                        stopFlags[job.jobId]?.set(true)
-                        activeCoroutines[job.jobId]?.cancel()
-                        appendLog(job.jobId, "Network disconnected — auto-pausing (will auto-resume when back online)...")
+                    if (autoReconnectEnabled || wifiOnlyMode) {
+                        pauseRunningForNetwork("Network disconnected — auto-pausing (will auto-resume when back online)...")
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    if (wifiOnlyMode && !isWifi) {
+                        pauseRunningForNetwork("Switched to mobile data (Wi-Fi Only mode) — auto-pausing until Wi-Fi returns...")
+                    } else if (isWifi && (autoReconnectEnabled || wifiOnlyMode)) {
+                        resumeNetworkPausedJobs("Wi-Fi restored — auto-resuming download ✓")
+                        scheduleNext()
                     }
                 }
 
                 override fun onAvailable(network: Network) {
-                    if (!autoReconnectEnabled) return
-                    val toResume = _jobs.value.filter { it.status == JobStatus.PAUSED && it.pausedByNetworkLoss }
-                    for (job in toResume) {
-                        appendLog(job.jobId, "Network restored — auto-resuming download ✓")
-                        resume(job.jobId)
+                    if (wifiOnlyMode && !isOnUnmeteredWifi()) return
+                    if (autoReconnectEnabled || wifiOnlyMode) {
+                        resumeNetworkPausedJobs("Network restored — auto-resuming download ✓")
+                        scheduleNext()
                     }
                 }
             })
@@ -510,11 +569,90 @@ class DownloadRepository private constructor(private val appContext: Context) {
         savePersistedJobs()
     }
 
+    fun pauseAll() {
+        val activeOrQueued = _jobs.value.filter { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
+        for (j in activeOrQueued) {
+            if (!j.isCriticalPhase) {
+                pause(j.jobId)
+            }
+        }
+    }
+
+    fun resumeAll() {
+        val paused = _jobs.value.filter { it.status == JobStatus.PAUSED }
+        for (j in paused) {
+            updateJob(j.jobId) { job ->
+                val resetTracks = job.tracks.map { t ->
+                    if (t.hasValidSavedFile()) t.copy(status = TrackStatus.COMPLETED, progress = 100f)
+                    else t.copy(status = TrackStatus.PENDING, error = "")
+                }
+                job.copy(
+                    tracks = resetTracks,
+                    status = JobStatus.QUEUED,
+                    pausedByNetworkLoss = false,
+                    detail = "Queued for resume..."
+                )
+            }
+        }
+        savePersistedJobs()
+        scheduleNext()
+    }
+
+    fun retryAllFailed() {
+        val failed = _jobs.value.filter { it.status == JobStatus.FAILED || it.status == JobStatus.CANCELED }
+        for (j in failed) {
+            updateJob(j.jobId) { job ->
+                val resetTracks = job.tracks.map { t ->
+                    if (t.hasValidSavedFile()) t.copy(status = TrackStatus.COMPLETED, progress = 100f)
+                    else t.copy(status = TrackStatus.PENDING, error = "")
+                }
+                job.copy(
+                    tracks = resetTracks,
+                    status = JobStatus.QUEUED,
+                    pausedByNetworkLoss = false,
+                    detail = "Retrying (keeping saved tracks & segments)..."
+                )
+            }
+        }
+        savePersistedJobs()
+        scheduleNext()
+    }
+
+    fun moveJob(jobId: String, delta: Int) {
+        val list = _jobs.value.toMutableList()
+        val idx = list.indexOfFirst { it.jobId == jobId }
+        if (idx < 0) return
+        val target = (idx + delta).coerceIn(0, list.lastIndex)
+        if (target == idx) return
+        val item = list.removeAt(idx)
+        list.add(target, item)
+        _jobs.value = list
+        savePersistedJobs()
+    }
+
     fun scheduleNext() {
-        if (activeCoroutines.isNotEmpty()) return
-        val next = _jobs.value.lastOrNull { it.status == JobStatus.QUEUED } ?: return
-        startForegroundService(next)
-        launchJob(next.jobId)
+        if (wifiOnlyMode && !isOnUnmeteredWifi()) {
+            val queued = _jobs.value.filter { it.status == JobStatus.QUEUED }
+            for (j in queued) {
+                updateJob(j.jobId) {
+                    it.copy(
+                        status = JobStatus.PAUSED,
+                        pausedByNetworkLoss = true,
+                        detail = "Waiting for Wi-Fi (Wi-Fi Only mode enabled)"
+                    )
+                }
+            }
+            return
+        }
+        while (activeCoroutines.size < maxConcurrentJobs) {
+            val next = _jobs.value.lastOrNull {
+                it.status == JobStatus.QUEUED && !activeCoroutines.containsKey(it.jobId)
+            } ?: break
+            if (activeCoroutines.isEmpty()) {
+                startForegroundService(next)
+            }
+            launchJob(next.jobId)
+        }
     }
 
     private fun startForegroundService(job: DownloadJobState) {
@@ -523,9 +661,36 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 putExtra("title", job.title)
                 putExtra("detail", job.detail)
                 putExtra("progress", job.progress.toInt())
+                putExtra("paused", false)
             }
             ContextCompat.startForegroundService(appContext, intent)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun updateAggregateNotification(updated: DownloadJobState) {
+        val running = _jobs.value.filter { it.status == JobStatus.RUNNING }
+        if (running.size > 1) {
+            val avgPct = running.map { it.progress }.average().toInt().coerceIn(0, 100)
+            val totalSpeed = running.sumOf { it.speedBytesPerSec }
+            val speedStr = if (totalSpeed > 0L) "${FormatUtils.formatSpeed(totalSpeed)}  •  " else ""
+            DownloadForegroundService.updateNotification(
+                appContext,
+                "Downloading ${running.size} videos ($avgPct%)",
+                "${speedStr}${updated.title}: ${updated.progress.toInt()}%",
+                avgPct,
+                isPaused = false
+            )
+        } else {
+            val metrics = updated.speedMetricsText()
+            val notifText = if (metrics.isNotBlank()) "$metrics  •  ${updated.detail}" else updated.detail
+            DownloadForegroundService.updateNotification(
+                appContext,
+                updated.title,
+                notifText,
+                updated.progress.toInt(),
+                isPaused = false
+            )
         }
     }
 
@@ -547,14 +712,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         updateJob(jobId) { existing ->
                             updated.copy(logs = existing.logs)
                         }
-                        val metrics = updated.speedMetricsText()
-                        val notifText = if (metrics.isNotBlank()) "$metrics  •  ${updated.detail}" else updated.detail
-                        DownloadForegroundService.updateNotification(
-                            appContext,
-                            updated.title,
-                            notifText,
-                            updated.progress.toInt()
-                        )
+                        updateAggregateNotification(updated)
                     },
                     onLog = { line ->
                         appendLog(jobId, line)
@@ -562,6 +720,15 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 )
                 updateJob(jobId) { existing -> result.copy(logs = existing.logs) }
                 history.recordJob(result)
+                if (result.status == JobStatus.COMPLETED) {
+                    DownloadForegroundService.showCompletedNotification(
+                        context = appContext,
+                        title = result.title,
+                        detail = result.detail,
+                        outputPath = result.outputPath,
+                        outputUri = result.outputUri
+                    )
+                }
             } catch (_: CancellationException) {
                 val paused = pauseFlag.get()
                 val byNet = netPauseFlag.get()
@@ -573,6 +740,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         etaSeconds = 0L,
                         pausedByNetworkLoss = byNet,
                         detail = when {
+                            byNet && wifiOnlyMode -> "Paused (waiting for Wi-Fi — will auto-resume)"
                             byNet -> "Paused (no internet — will auto-resume when back online)"
                             paused -> "Paused at ${existing.progress.toInt()}% — tap Resume to continue"
                             else -> "Canceled"
@@ -590,7 +758,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 val nextQueued = _jobs.value.any { it.status == JobStatus.QUEUED }
                 if (nextQueued) {
                     scheduleNext()
-                } else {
+                }
+                if (activeCoroutines.isEmpty()) {
                     DownloadForegroundService.stopService(appContext)
                 }
             }

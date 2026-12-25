@@ -501,20 +501,35 @@ class DownloadEngine(
         isStopped: () -> Boolean
     ): ByteArray {
         var lastErr: Exception? = null
-        for (attempt in 0..retries) {
+        val maxRetries = retries.coerceIn(0, 10)
+        for (attempt in 0..maxRetries) {
             if (isStopped()) throw CancellationException("Paused")
             try {
                 val reqBuilder = Request.Builder().url(url)
                 for ((k, v) in headers) reqBuilder.header(k, v)
-                fetcher.client.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+                fetcher.segmentClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
+                        if (code == 401 || code == 403 || code == 404 || code == 410) {
+                            throw IllegalStateException("HTTP $code (link may have expired)")
+                        }
+                        throw RuntimeException("HTTP $code")
+                    }
                     return resp.body?.bytes() ?: throw RuntimeException("Empty body")
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (fatal: IllegalStateException) {
+                throw fatal
             } catch (e: Exception) {
                 lastErr = e
-                if (attempt < retries) delay(400L * (attempt + 1))
+                if (attempt < maxRetries) {
+                    val isRateLimited = e.message?.contains("429") == true || e.message?.contains("503") == true
+                    val baseMs = if (isRateLimited) 1200L else 350L
+                    val expMs = (baseMs * (1L shl attempt.coerceAtMost(4))).coerceAtMost(5000L)
+                    val jitter = (System.nanoTime() and 0xFFL)
+                    delay(expMs + jitter)
+                }
             }
         }
         throw lastErr ?: RuntimeException("Download failed")
@@ -586,10 +601,12 @@ class DownloadEngine(
         outFile.writeText(sb.toString(), Charsets.UTF_8)
     }
 
-    private fun exportToPublicDownloads(src: File, displayName: String): Triple<String, String, Long> {
+    fun exportToPublicDownloads(src: File, displayName: String): Triple<String, String, Long> {
         val mime = when (src.extension.lowercase()) {
             "mkv" -> "video/x-matroska"
             "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "aac" -> "audio/aac"
             "vtt" -> "text/vtt"
             "srt" -> "application/x-subrip"
             else -> "video/mp4"
