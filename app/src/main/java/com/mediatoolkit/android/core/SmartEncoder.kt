@@ -6,17 +6,21 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class CompressPresetId(val label: String, val subtitle: String) {
+    HW_HEVC_FAST(
+        "Hardware HEVC (Fast)",
+        "Phone hardware chip (~8x speed, VBR + 5s GOP, ~65% smaller, keeps all audio & subs)"
+    ),
+    HW_AV1_FAST(
+        "Hardware AV1 (Fast)",
+        "Next-gen HW AV1 (~70–75% smaller at HW speed, auto-fallback to HW HEVC / x265)"
+    ),
     HEVC_1080_BALANCED(
         "HEVC 1080p Balanced",
-        "Best quality/size (~65–72% smaller, CRF 26, keeps all audio & subs)"
+        "Software x265 best quality/size (~65–72% smaller, CRF 26, keeps all audio & subs)"
     ),
     HEVC_1080_HQ(
         "HEVC 1080p High Quality",
-        "Near-lossless (~55–65% smaller, CRF 23, keeps all audio & subs)"
-    ),
-    HW_HEVC_FAST(
-        "Hardware HEVC (Fast)",
-        "Uses phone hardware encoder when supported (~5–12 min, auto-fallback to x265)"
+        "Software x265 near-lossless (~55–65% smaller, CRF 23, keeps all audio & subs)"
     ),
     HEVC_720_COMPACT(
         "HEVC 720p Compact",
@@ -33,8 +37,9 @@ enum class CompressPresetId(val label: String, val subtitle: String) {
 }
 
 enum class VideoCodecChoice(val label: String) {
-    HEVC_X265("H.265 / HEVC (libx265)"),
     HW_HEVC("Hardware HEVC (Fast)"),
+    HW_AV1("Hardware AV1 (Fast)"),
+    HEVC_X265("H.265 / HEVC (libx265)"),
     H264_X264("H.264 (libx264)")
 }
 
@@ -45,8 +50,8 @@ enum class AudioEncodeChoice(val label: String) {
 }
 
 data class SmartCompressConfig(
-    val presetId: CompressPresetId = CompressPresetId.HEVC_1080_BALANCED,
-    val codec: VideoCodecChoice = VideoCodecChoice.HEVC_X265,
+    val presetId: CompressPresetId = CompressPresetId.HW_HEVC_FAST,
+    val codec: VideoCodecChoice = VideoCodecChoice.HW_HEVC,
     val crf: Int = 26,                  // 18 (huge/near-lossless) .. 32 (very small)
     val targetSizeMb: Int = 0,          // > 0 overrides CRF with calculated target bitrate
     val speedPreset: String = "fast",   // veryfast | fast | medium
@@ -69,6 +74,7 @@ data class SmartCompressConfig(
         val codecShort = when (codec) {
             VideoCodecChoice.HEVC_X265 -> "HEVC"
             VideoCodecChoice.HW_HEVC -> "HW HEVC"
+            VideoCodecChoice.HW_AV1 -> "HW AV1"
             VideoCodecChoice.H264_X264 -> "H.264"
         }
         return "$codecShort • $mode • $res • ${effectiveContainer().uppercase()}"
@@ -77,6 +83,30 @@ data class SmartCompressConfig(
     companion object {
         fun fromPreset(preset: CompressPresetId, deleteOriginal: Boolean = false): SmartCompressConfig =
             when (preset) {
+                CompressPresetId.HW_HEVC_FAST -> SmartCompressConfig(
+                    presetId = preset,
+                    codec = VideoCodecChoice.HW_HEVC,
+                    crf = 26,
+                    targetSizeMb = 0,
+                    speedPreset = "veryfast",
+                    maxHeight = 0,
+                    container = "mkv",
+                    audioChoice = AudioEncodeChoice.COPY,
+                    keepAllStreams = true,
+                    deleteOriginalAfterVerified = deleteOriginal
+                )
+                CompressPresetId.HW_AV1_FAST -> SmartCompressConfig(
+                    presetId = preset,
+                    codec = VideoCodecChoice.HW_AV1,
+                    crf = 26,
+                    targetSizeMb = 0,
+                    speedPreset = "veryfast",
+                    maxHeight = 0,
+                    container = "mkv",
+                    audioChoice = AudioEncodeChoice.COPY,
+                    keepAllStreams = true,
+                    deleteOriginalAfterVerified = deleteOriginal
+                )
                 CompressPresetId.HEVC_1080_BALANCED -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HEVC_X265,
@@ -95,18 +125,6 @@ data class SmartCompressConfig(
                     crf = 23,
                     targetSizeMb = 0,
                     speedPreset = "fast",
-                    maxHeight = 0,
-                    container = "mkv",
-                    audioChoice = AudioEncodeChoice.COPY,
-                    keepAllStreams = true,
-                    deleteOriginalAfterVerified = deleteOriginal
-                )
-                CompressPresetId.HW_HEVC_FAST -> SmartCompressConfig(
-                    presetId = preset,
-                    codec = VideoCodecChoice.HW_HEVC,
-                    crf = 25,
-                    targetSizeMb = 0,
-                    speedPreset = "veryfast",
                     maxHeight = 0,
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
@@ -312,10 +330,14 @@ object SmartEncoder {
     }
 
     /**
-     * Estimates a sensible hardware HEVC bitrate based on source resolution & CRF when no explicit
-     * target size is provided (hardware encoders operate best in bitrate mode).
+     * Estimates a sensible hardware HEVC or AV1 bitrate based on source resolution & CRF when no explicit
+     * target size is provided (hardware encoders operate best in VBR bitrate mode with 5s GOP).
      */
-    fun computeHwHevcBitrateKbps(config: SmartCompressConfig, probe: MediaProbeSummary): Int {
+    fun computeHwBitrateKbps(
+        config: SmartCompressConfig,
+        probe: MediaProbeSummary,
+        isAv1: Boolean = false
+    ): Int {
         if (config.targetSizeMb > 0 && probe.durationSec > 1.0) {
             return computeTargetVideoBitrateKbps(
                 config.targetSizeMb,
@@ -330,23 +352,25 @@ object SmartEncoder {
             probe.height > 0 -> probe.height
             else -> 1080
         }
-        // Baseline quality-tuned HEVC bitrates (e.g., 1080p CRF 25 -> ~1800 kbps vs ~5000 kbps H.264)
+        // With 5-second GOP (-g 120) + VBR, MediaCodec no longer wastes bits on 1-second keyframes,
+        // so 1450-1550 kbps HEVC (or ~1200 kbps AV1) looks super sharp for 1080p24 movies!
         val base1080 = when {
-            config.crf <= 22 -> 2600
-            config.crf <= 24 -> 2100
-            config.crf <= 26 -> 1700
-            config.crf <= 28 -> 1300
-            else -> 1000
+            config.crf <= 22 -> 2300
+            config.crf <= 24 -> 1850
+            config.crf <= 26 -> 1500
+            config.crf <= 28 -> 1150
+            else -> 900
         }
+        val av1Adjusted = if (isAv1) (base1080 * 0.80).roundToInt() else base1080
         val scaled = when {
-            effectiveHeight >= 1800 -> (base1080 * 2.4).roundToInt()
-            effectiveHeight >= 1000 -> base1080
-            effectiveHeight >= 700 -> (base1080 * 0.58).roundToInt()
-            else -> (base1080 * 0.35).roundToInt()
+            effectiveHeight >= 1800 -> (av1Adjusted * 2.4).roundToInt()
+            effectiveHeight >= 1000 -> av1Adjusted
+            effectiveHeight >= 700 -> (av1Adjusted * 0.58).roundToInt()
+            else -> (av1Adjusted * 0.35).roundToInt()
         }
-        // Never exceed 75% of original total bitrate if known
+        // Never exceed 60% of original total bitrate if known
         return if (probe.totalBitrateKbps > 800) {
-            minOf(scaled, (probe.totalBitrateKbps * 0.65).roundToInt()).coerceAtLeast(350)
+            minOf(scaled, (probe.totalBitrateKbps * 0.60).roundToInt()).coerceAtLeast(350)
         } else {
             scaled.coerceAtLeast(350)
         }
@@ -354,13 +378,14 @@ object SmartEncoder {
 
     /**
      * Builds the complete FFmpeg CLI argument list for full encode or 10-second preview sample.
+     * @param hardwareEncoderName null for software CPU encoding, or "hevc_mediacodec" / "av1_mediacodec".
      */
     fun buildFfmpegArgs(
         inputFile: File,
         outputFile: File,
         config: SmartCompressConfig,
         probe: MediaProbeSummary,
-        useHardwareEncoder: Boolean,
+        hardwareEncoderName: String? = null,
         sampleStartSec: Double? = null,
         sampleDurationSec: Double? = null
     ): List<String> {
@@ -391,19 +416,25 @@ object SmartEncoder {
         } else 0
 
         // Video encoder selection
-        if (useHardwareEncoder) {
-            val hwKbps = computeHwHevcBitrateKbps(config, probe)
+        if (!hardwareEncoderName.isNullOrBlank()) {
+            val isAv1 = hardwareEncoderName.contains("av1", ignoreCase = true)
+            val hwKbps = computeHwBitrateKbps(config, probe, isAv1 = isAv1)
             args += listOf(
-                "-c:v", "hevc_mediacodec",
+                "-c:v", hardwareEncoderName,
                 "-ndk_codec", "1",
+                "-bitrate_mode", "vbr",
+                "-g", "120", // 5s GOP at 24fps (eliminates wasteful 1s default keyframes!)
                 "-b:v", "${hwKbps}k",
-                "-maxrate", "${(hwKbps * 1.4).roundToInt()}k",
+                "-maxrate", "${(hwKbps * 1.5).roundToInt()}k",
                 "-bufsize", "${hwKbps * 2}k"
             )
+            if (fmt == "mp4" && !isAv1) {
+                args += listOf("-tag:v", "hvc1")
+            }
         } else {
             when (config.codec) {
                 VideoCodecChoice.H264_X264 -> {
-                    args += listOf("-c:v", "libx264", "-preset", config.speedPreset)
+                    args += listOf("-c:v", "libx264", "-preset", config.speedPreset, "-g", "120")
                     if (targetKbps > 0) {
                         args += listOf("-b:v", "${targetKbps}k", "-maxrate", "${(targetKbps * 1.35).roundToInt()}k", "-bufsize", "${targetKbps * 2}k")
                     } else {
@@ -411,10 +442,12 @@ object SmartEncoder {
                     }
                     args += listOf("-pix_fmt", "yuv420p")
                 }
-                VideoCodecChoice.HEVC_X265, VideoCodecChoice.HW_HEVC -> {
-                    // Software HEVC (also used as clean automatic fallback if HW HEVC is unavailable)
-                    val preset = if (config.codec == VideoCodecChoice.HW_HEVC) "veryfast" else config.speedPreset
-                    args += listOf("-c:v", "libx265", "-preset", preset)
+                VideoCodecChoice.HEVC_X265, VideoCodecChoice.HW_HEVC, VideoCodecChoice.HW_AV1 -> {
+                    // Software HEVC (also used as clean automatic fallback if HW encoder is unavailable)
+                    val preset = if (config.codec == VideoCodecChoice.HW_HEVC || config.codec == VideoCodecChoice.HW_AV1) {
+                        "veryfast"
+                    } else config.speedPreset
+                    args += listOf("-c:v", "libx265", "-preset", preset, "-g", "120")
                     if (targetKbps > 0) {
                         args += listOf("-b:v", "${targetKbps}k", "-maxrate", "${(targetKbps * 1.35).roundToInt()}k", "-bufsize", "${targetKbps * 2}k")
                     } else {

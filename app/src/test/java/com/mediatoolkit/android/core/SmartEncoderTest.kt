@@ -72,9 +72,11 @@ class SmartEncoderTest {
             outputFile = File("/tmp/out.mkv"),
             config = cfg,
             probe = probe,
-            useHardwareEncoder = false
+            hardwareEncoderName = null
         )
         assertTrue(args.contains("libx265"))
+        assertTrue(args.contains("-g"))
+        assertTrue(args.contains("120"))
         assertTrue(args.contains("-map"))
         assertTrue(args.contains("0:a?"))
         assertTrue(args.contains("0:s?"))
@@ -83,16 +85,34 @@ class SmartEncoderTest {
         assertTrue(args.contains("-c:s"))
         assertFalse(args.contains("hevc_mediacodec"))
 
-        // Hardware HEVC args include hevc_mediacodec + -ndk_codec 1
+        // Hardware HEVC args include hevc_mediacodec + -ndk_codec 1 + -bitrate_mode vbr + -g 120
         val hwArgs = SmartEncoder.buildFfmpegArgs(
             inputFile = File("/tmp/in.mkv"),
             outputFile = File("/tmp/out.mkv"),
             config = SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST),
             probe = probe,
-            useHardwareEncoder = true
+            hardwareEncoderName = "hevc_mediacodec"
         )
         assertTrue(hwArgs.contains("hevc_mediacodec"))
         assertTrue(hwArgs.contains("-ndk_codec"))
+        assertTrue(hwArgs.contains("-bitrate_mode"))
+        assertTrue(hwArgs.contains("vbr"))
+        assertTrue(hwArgs.contains("-g"))
+        assertTrue(hwArgs.contains("120"))
+
+        // Hardware AV1 args include av1_mediacodec with lower bitrate than HEVC
+        val av1Args = SmartEncoder.buildFfmpegArgs(
+            inputFile = File("/tmp/in.mkv"),
+            outputFile = File("/tmp/out.mkv"),
+            config = SmartCompressConfig.fromPreset(CompressPresetId.HW_AV1_FAST),
+            probe = probe,
+            hardwareEncoderName = "av1_mediacodec"
+        )
+        assertTrue(av1Args.contains("av1_mediacodec"))
+        assertTrue(av1Args.contains("vbr"))
+        val hevcKbps = SmartEncoder.computeHwBitrateKbps(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST), probe, isAv1 = false)
+        val av1Kbps = SmartEncoder.computeHwBitrateKbps(SmartCompressConfig.fromPreset(CompressPresetId.HW_AV1_FAST), probe, isAv1 = true)
+        assertTrue("Expected AV1 bitrate ($av1Kbps) < HEVC bitrate ($hevcKbps)", av1Kbps < hevcKbps)
 
         // 10s sample estimation: 2 MB per 10s over 8335s -> ~1.67 GB
         val estFull = SmartEncoder.estimateFullSizeFromSample(2L * 1024L * 1024L, 10.0, 8335.0)

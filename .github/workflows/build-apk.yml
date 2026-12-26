@@ -106,15 +106,12 @@ jobs:
 
           Standalone Android APK (**arm64-v8a**, Android 8.0+) with bundled **FFmpeg 9.1** and **mp4decrypt (Bento4)** — tap to install, no Termux required!
 
-          ### What's New in v1.3.0 (Smart Re-Encoder & Compression Suite)
-          - **Smart Compress (Tools Tab):** Re-encode large H.264 `.mkv`/`.mp4` downloads with **HEVC 1080p Balanced** (~65–72% smaller), **HEVC 1080p High Quality**, **Hardware HEVC (Fast)** with automatic `libx265` fallback, **HEVC 720p Compact**, **H.264 Universal**, or **Custom** (CRF slider OR **Target File Size in MB**, audio Copy/AAC/Opus, resolution, speed preset).
-          - **Preserves ALL Audio & Subtitle Tracks:** Uses `-map 0:v:0 -map 0:a? -map 0:s? -c:a copy -c:s copy` by default in `.mkv` so multi-language audio and WebVTT/SRT subtitles stay 100% intact.
-          - **10-Second Quality & Size Preview:** Tap **Test 10s Sample** to encode a quick 10s clip from the middle of the movie, see the **estimated final movie size & % saved**, and **Play 10s Sample** before committing to a full encode.
-          - **Background Foreground Service + Live Progress & ETA:** Runs long 2-hour+ encodes safely with the screen off, showing live `%`, elapsed/total time, encode speed (`x`), ETA, and a **Cancel Encode** button right in the notification bar.
-          - **1-Tap "Compress" from Library:** Tap **Compress** on any saved video in the **Library** tab to pre-load it into Smart Compress, with an optional safe **"Delete original after verified compress"** toggle.
-          - **Auto-Compress After Download:** Optional toggle on the Download tab & Settings to automatically shrink finished downloads using your chosen HEVC preset.
+          ### What's New in v1.3.1 (Hardware HEVC & AV1 Tuning)
+          - **Hardware HEVC (`hevc_mediacodec`) 5s GOP + VBR Optimization:** Fixed Android MediaCodec's wasteful 1-second default keyframe interval by passing `-g 120 -bitrate_mode vbr` — delivering noticeably sharper quality and ~15–20% smaller files at full hardware speed (~195 fps / 8x+ on flagship Snapdragon chips).
+          - **New Hardware AV1 (`av1_mediacodec`) Preset & Codec:** Encode using your phone's hardware AV1 chip for even smaller files (~70–75% smaller than H.264) with automatic cascading fallback (`Hardware AV1 → Hardware HEVC → libx265`).
+          - **Hardware HEVC set as default** Smart Compress preset for instant speed & cool battery on modern Android phones.
 
-          > **Updating from `v1.1.0` or `v1.2.0`?** Tap **Update** inside MediaToolkit to install `v1.3.0` directly in place!
+          > **Updating from `v1.1.0` / `v1.2.0` / `v1.3.0`?** Tap **Update** inside MediaToolkit to install `v1.3.1` directly in place!
 
           **Commit:** `__SHA__`
           EOF

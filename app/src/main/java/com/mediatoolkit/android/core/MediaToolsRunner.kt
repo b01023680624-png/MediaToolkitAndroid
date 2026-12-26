@@ -288,16 +288,17 @@ class MediaToolsRunner(
                 "${probe.audioStreams} audio, ${probe.subtitleStreams} sub(s)"
         )
 
-        suspend fun attemptEncode(useHw: Boolean): Boolean {
+        suspend fun attemptEncode(hwEncoder: String?): Boolean {
             if (outputFile.exists()) outputFile.delete()
             val args = SmartEncoder.buildFfmpegArgs(
                 inputFile = inputFile,
                 outputFile = outputFile,
                 config = config,
                 probe = probe,
-                useHardwareEncoder = useHw
+                hardwareEncoderName = hwEncoder
             )
-            onLog("Running FFmpeg (${if (useHw) "Hardware HEVC" else config.codec.label}) -> ${outputFile.name}...")
+            val label = hwEncoder ?: config.codec.label
+            onLog("Running FFmpeg ($label) -> ${outputFile.name}...")
             val code = nativeTools.runProcess(
                 bin = nativeTools.ffmpegBinary,
                 args = args,
@@ -318,12 +319,21 @@ class MediaToolsRunner(
             return code == 0 && outputFile.isFile && outputFile.length() > 0L
         }
 
-        if (config.codec == VideoCodecChoice.HW_HEVC) {
-            val hwOk = attemptEncode(useHw = true)
-            if (hwOk || isCanceled()) return@withContext hwOk
-            onLog("Hardware HEVC encoder unavailable in CLI mode on this device — switching cleanly to fast libx265...")
+        when (config.codec) {
+            VideoCodecChoice.HW_AV1 -> {
+                if (attemptEncode("av1_mediacodec") || isCanceled()) return@withContext !isCanceled()
+                onLog("Hardware AV1 unavailable on this device — trying Hardware HEVC (hevc_mediacodec)...")
+                if (attemptEncode("hevc_mediacodec") || isCanceled()) return@withContext !isCanceled()
+                onLog("Hardware HEVC unavailable — falling back to fast libx265...")
+                attemptEncode(null)
+            }
+            VideoCodecChoice.HW_HEVC -> {
+                if (attemptEncode("hevc_mediacodec") || isCanceled()) return@withContext !isCanceled()
+                onLog("Hardware HEVC unavailable in CLI mode — switching cleanly to fast libx265...")
+                attemptEncode(null)
+            }
+            else -> attemptEncode(null)
         }
-        attemptEncode(useHw = false)
     }
 
     suspend fun runPreviewSample(
@@ -349,14 +359,14 @@ class MediaToolsRunner(
                     "(${config.summary()})..."
             )
 
-            suspend fun trySample(useHw: Boolean): Boolean {
+            suspend fun trySample(hwEncoder: String?): Boolean {
                 if (outFile.exists()) outFile.delete()
                 val args = SmartEncoder.buildFfmpegArgs(
                     inputFile = inFile,
                     outputFile = outFile,
                     config = config,
                     probe = probe,
-                    useHardwareEncoder = useHw,
+                    hardwareEncoderName = hwEncoder,
                     sampleStartSec = sampleStart,
                     sampleDurationSec = sampleDur
                 )
@@ -364,14 +374,26 @@ class MediaToolsRunner(
                 return !isCanceled() && code == 0 && outFile.isFile && outFile.length() > 0L
             }
 
-            var ok = if (config.codec == VideoCodecChoice.HW_HEVC) {
-                val hw = trySample(true)
-                if (!hw && !isCanceled()) {
-                    onLog("Hardware HEVC sample unavailable — testing fast libx265 fallback...")
-                    trySample(false)
-                } else hw
-            } else {
-                trySample(false)
+            val ok = when (config.codec) {
+                VideoCodecChoice.HW_AV1 -> {
+                    val av1 = trySample("av1_mediacodec")
+                    if (av1 || isCanceled()) av1 else {
+                        onLog("Hardware AV1 sample unavailable — trying Hardware HEVC...")
+                        val hevc = trySample("hevc_mediacodec")
+                        if (hevc || isCanceled()) hevc else {
+                            onLog("Hardware HEVC sample unavailable — testing fast libx265 fallback...")
+                            trySample(null)
+                        }
+                    }
+                }
+                VideoCodecChoice.HW_HEVC -> {
+                    val hw = trySample("hevc_mediacodec")
+                    if (!hw && !isCanceled()) {
+                        onLog("Hardware HEVC sample unavailable — testing fast libx265 fallback...")
+                        trySample(null)
+                    } else hw
+                }
+                else -> trySample(null)
             }
 
             if (isCanceled()) return@withContext PreviewSampleResult(false, "Preview canceled.")

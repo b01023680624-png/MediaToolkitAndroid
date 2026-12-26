@@ -353,7 +353,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
     var trimEnd by remember { mutableStateOf("") }
     var trimReencode by remember { mutableStateOf(false) }
     var audioMode by remember { mutableStateOf("m4a_aac") }
-    var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HEVC_1080_BALANCED)) }
+    var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST)) }
     var useTargetSizeMode by remember { mutableStateOf(false) }
     var targetSizeMbText by remember { mutableStateOf("1500") }
     var decryptKeys by remember { mutableStateOf("") }
