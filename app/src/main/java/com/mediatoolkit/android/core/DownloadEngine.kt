@@ -13,6 +13,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Request
@@ -38,6 +40,8 @@ class DownloadEngine(
 ) {
     private val aesKeyCache = ConcurrentHashMap<String, ByteArray>()
     private val activeCalls = ConcurrentHashMap<String, MutableSet<Call>>()
+    // Serializes FFmpeg auto-compression to 1 active encode at a time while other jobs download in parallel
+    private val compressSemaphore = Semaphore(1)
 
     /**
      * Immediately aborts every in-flight OkHttp socket for [jobId] so Pause & Cancel
@@ -570,38 +574,59 @@ class DownloadEngine(
             val compOut = File(wsDir, "${safeName}_compressed.$compExt")
             val origBytes = stagedFinal.length()
 
+            // Immediately enter "compressing" phase so DownloadRepository frees the network slot
+            // and starts downloading the next queued job right away!
+            val waitingForPrev = compressSemaphore.availablePermits == 0
             job = job.copy(
                 activePhase = "compressing",
                 speedBytesPerSec = 0L,
                 etaSeconds = 0L,
-                detail = "Compressing (${compressCfg.summary()})..."
+                detail = if (waitingForPrev) {
+                    "Download done ✓ — waiting for previous compression to finish..."
+                } else {
+                    "Compressing (${compressCfg.summary()})..."
+                }
             )
             onStateUpdate(job)
-            onLog("--- Auto-Compressing ${FormatUtils.formatBytes(origBytes)} with ${compressCfg.summary()} ---")
+            if (waitingForPrev) {
+                onLog("Download finished — queued for Auto-Compress while previous encode completes...")
+            }
 
-            val toolsRunner = MediaToolsRunner(context, nativeTools, this@DownloadEngine)
-            var lastEmit = 0L
-            val compOk = toolsRunner.runSmartCompressOnLocalFile(
-                inputFile = stagedFinal,
-                outputFile = compOut,
-                config = compressCfg,
-                onLog = onLog,
-                onProgress = { upd ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmit >= 750L) {
-                        lastEmit = now
-                        job = job.copy(
-                            activePhase = "compressing",
-                            progress = upd.percent.coerceIn(0f, 99f),
-                            etaSeconds = upd.etaSeconds,
-                            downloadedBytes = upd.outSizeBytes,
-                            detail = "Compressing: ${upd.summaryLine()}"
-                        )
-                        onStateUpdate(job)
-                    }
-                },
-                isCanceled = isStopped
-            )
+            val compOk = compressSemaphore.withPermit {
+                if (isStopped()) throw CancellationException("Paused")
+                job = job.copy(
+                    activePhase = "compressing",
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    detail = "Compressing (${compressCfg.summary()})..."
+                )
+                onStateUpdate(job)
+                onLog("--- Auto-Compressing ${FormatUtils.formatBytes(origBytes)} with ${compressCfg.summary()} ---")
+
+                val toolsRunner = MediaToolsRunner(context, nativeTools, this@DownloadEngine)
+                var lastEmit = 0L
+                toolsRunner.runSmartCompressOnLocalFile(
+                    inputFile = stagedFinal,
+                    outputFile = compOut,
+                    config = compressCfg,
+                    onLog = onLog,
+                    onProgress = { upd ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit >= 750L) {
+                            lastEmit = now
+                            job = job.copy(
+                                activePhase = "compressing",
+                                progress = upd.percent.coerceIn(0f, 99f),
+                                etaSeconds = upd.etaSeconds,
+                                downloadedBytes = upd.outSizeBytes,
+                                detail = "Compressing: ${upd.summaryLine()}"
+                            )
+                            onStateUpdate(job)
+                        }
+                    },
+                    isCanceled = isStopped
+                )
+            }
             if (isStopped()) throw CancellationException("Paused")
             if (compOk && compOut.isFile && compOut.length() > 0L) {
                 val savedPct = if (origBytes > 0L) {

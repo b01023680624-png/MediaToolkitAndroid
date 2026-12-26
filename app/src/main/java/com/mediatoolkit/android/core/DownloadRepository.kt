@@ -45,6 +45,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
     val jobs: StateFlow<List<DownloadJobState>> = _jobs.asStateFlow()
 
     private val activeCoroutines = ConcurrentHashMap<String, Job>()
+    private val compressingJobIds = ConcurrentHashMap.newKeySet<String>()
     private val stopFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val networkPauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -656,6 +657,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
         networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(true)
         stopFlags[jobId]?.set(true)
+        compressingJobIds.remove(jobId)
         activeCoroutines.remove(jobId)?.cancel()
         scope.launch(Dispatchers.IO) { engine.cancelActiveCalls(jobId) }
         updateJob(jobId) {
@@ -703,6 +705,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
         networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(false)
         stopFlags[jobId]?.set(true)
+        compressingJobIds.remove(jobId)
         activeCoroutines.remove(jobId)?.cancel()
         scope.launch(Dispatchers.IO) { engine.cancelActiveCalls(jobId) }
         updateJob(jobId) {
@@ -832,7 +835,13 @@ class DownloadRepository private constructor(private val appContext: Context) {
             }
             return
         }
-        while (activeCoroutines.size < maxConcurrentJobs) {
+        // Pipeline: jobs currently in "compressing" phase free up the download slot so the next
+        // queued job can download immediately while encoding runs in the background!
+        // Cap pending compressing jobs at 2 so disk doesn't accumulate unbounded uncompressed files.
+        while (true) {
+            val activeDownloaders = activeCoroutines.keys.count { it !in compressingJobIds }
+            val compressingCount = compressingJobIds.size
+            if (activeDownloaders >= maxConcurrentJobs || compressingCount >= 2) break
             val next = _jobs.value.lastOrNull {
                 it.status == JobStatus.QUEUED && !activeCoroutines.containsKey(it.jobId)
             } ?: break
@@ -867,16 +876,31 @@ class DownloadRepository private constructor(private val appContext: Context) {
         val running = _jobs.value.filter { it.status == JobStatus.RUNNING }
         if (running.isEmpty()) return
         if (running.size > 1) {
-            val avgPct = running.map { it.progress }.average().toInt().coerceIn(0, 100)
-            val totalSpeed = running.sumOf { it.speedBytesPerSec }
+            val downloading = running.filter { it.activePhase != "compressing" }
+            val compressing = running.filter { it.activePhase == "compressing" }
+            val totalSpeed = downloading.sumOf { it.speedBytesPerSec }
             val speedStr = if (totalSpeed > 0L) "${FormatUtils.formatSpeed(totalSpeed)}  •  " else ""
-            DownloadForegroundService.updateNotification(
-                appContext,
-                "Downloading ${running.size} videos ($avgPct%)",
-                "${speedStr}${updated.title}: ${updated.progress.toInt()}%",
-                avgPct,
-                isPaused = false
-            )
+            if (downloading.isNotEmpty() && compressing.isNotEmpty()) {
+                val dl = downloading.first()
+                val cp = compressing.first()
+                DownloadForegroundService.updateNotification(
+                    appContext,
+                    "Downloading ${downloading.size} • Compressing ${compressing.size}",
+                    "${speedStr}${dl.title} (${dl.progress.toInt()}%) | Compress ${cp.title} (${cp.progress.toInt()}%)",
+                    dl.progress.toInt().coerceIn(0, 100),
+                    isPaused = false
+                )
+            } else {
+                val avgPct = running.map { it.progress }.average().toInt().coerceIn(0, 100)
+                val verb = if (compressing.size == running.size) "Compressing" else "Downloading"
+                DownloadForegroundService.updateNotification(
+                    appContext,
+                    "$verb ${running.size} videos ($avgPct%)",
+                    "${speedStr}${updated.title}: ${updated.progress.toInt()}%",
+                    avgPct,
+                    isPaused = false
+                )
+            }
         } else {
             val metrics = updated.speedMetricsText()
             val notifText = if (metrics.isNotBlank()) "$metrics  •  ${updated.detail}" else updated.detail
@@ -900,6 +924,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
         stopFlags[jobId] = stopFlag
         pauseFlags[jobId] = pauseFlag
         networkPauseFlags[jobId] = netPauseFlag
+        compressingJobIds.remove(jobId)
 
         // Flip immediately to RUNNING so UI feels instant on Resume / Start
         updateJob(jobId) { existing ->
@@ -918,6 +943,14 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         if (stopFlag.get() || jobGenerations[jobId] != gen) return@runJob
                         updateJob(jobId) { existing ->
                             updated.copy(logs = existing.logs)
+                        }
+                        // As soon as a job moves to compression, free its download slot & start next queued download!
+                        if (updated.activePhase == "compressing") {
+                            if (compressingJobIds.add(jobId)) {
+                                scheduleNext()
+                            }
+                        } else {
+                            compressingJobIds.remove(jobId)
                         }
                         updateAggregateNotification(updated)
                     },
@@ -960,6 +993,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 appendLog(jobId, if (paused) "--- Paused (saved segments kept) ---" else "--- Canceled ---")
             } finally {
                 if (jobGenerations[jobId] == gen) {
+                    compressingJobIds.remove(jobId)
                     activeCoroutines.remove(jobId)
                     stopFlags.remove(jobId)
                     pauseFlags.remove(jobId)
