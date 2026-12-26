@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -56,6 +57,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -75,17 +77,26 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.mediatoolkit.android.core.AudioEncodeChoice
 import com.mediatoolkit.android.core.BatchCommandSplitter
+import com.mediatoolkit.android.core.CompressPresetId
 import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.LibraryMediaItem
 import com.mediatoolkit.android.core.MediaLibraryManager
+import com.mediatoolkit.android.core.SmartCompressConfig
 import com.mediatoolkit.android.core.TrackPresetRules
+import com.mediatoolkit.android.core.VideoCodecChoice
+import java.io.File
 
 // ── #8 Built-in Library / Downloads Tab ──────────────────────────────────────────
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LibraryScreen(viewModel: MainViewModel) {
+fun LibraryScreen(
+    viewModel: MainViewModel,
+    onCompressItem: (LibraryMediaItem) -> Unit
+) {
     val context = LocalContext.current
     val items by viewModel.libraryItems.collectAsState()
     val loading by viewModel.libraryLoading.collectAsState()
@@ -278,6 +289,13 @@ fun LibraryScreen(viewModel: MainViewModel) {
                                     Spacer(Modifier.width(4.dp))
                                     Text("Play")
                                 }
+                                if (!item.isAudioOnly()) {
+                                    OutlinedButton(onClick = { onCompressItem(item) }) {
+                                        Icon(Icons.Default.Tune, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Compress")
+                                    }
+                                }
                                 OutlinedButton(onClick = {
                                     MediaLibraryManager.shareMedia(context, item)
                                 }) {
@@ -310,7 +328,7 @@ fun LibraryScreen(viewModel: MainViewModel) {
     }
 }
 
-// ── #5 Standalone FFmpeg & mp4decrypt Tools Tab ──────────────────────────────────
+// ── #5 Standalone FFmpeg & mp4decrypt Tools + Smart Compress Tab ─────────────────
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -318,8 +336,8 @@ fun ToolsScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     val ts by viewModel.toolsState.collectAsState()
 
-    var selectedTool by remember { mutableIntStateOf(0) }
-    val toolLabels = listOf("Remux", "Trim", "Extract Audio", "Compress", "mp4decrypt", "Inspect")
+    var selectedTool by remember { mutableIntStateOf(3) } // Default to Smart Compress!
+    val toolLabels = listOf("Remux", "Trim", "Extract Audio", "Smart Compress", "mp4decrypt", "Inspect")
 
     // Shared file picker state
     var primaryUri by remember { mutableStateOf<Uri?>(null) }
@@ -335,24 +353,39 @@ fun ToolsScreen(viewModel: MainViewModel) {
     var trimEnd by remember { mutableStateOf("") }
     var trimReencode by remember { mutableStateOf(false) }
     var audioMode by remember { mutableStateOf("m4a_aac") }
-    var compressPreset by remember { mutableStateOf("720p") }
+    var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HEVC_1080_BALANCED)) }
+    var useTargetSizeMode by remember { mutableStateOf(false) }
+    var targetSizeMbText by remember { mutableStateOf("1500") }
     var decryptKeys by remember { mutableStateOf("") }
+
+    // Auto-fill when user taps "Compress" from the Library tab!
+    LaunchedEffect(ts.preloadedLibraryItem?.id) {
+        val libItem = ts.preloadedLibraryItem
+        if (libItem != null) {
+            val resolved = MediaLibraryManager.resolveUri(context, libItem)
+            if (resolved != null) {
+                selectedTool = 3
+                primaryUri = resolved
+                primaryName = "${libItem.name} (${FormatUtils.formatBytes(libItem.sizeBytes)})"
+                outputName = "${libItem.name.substringBeforeLast('.')}_hevc"
+            }
+        }
+    }
 
     val primaryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            viewModel.clearPreloadedLibraryItem()
             primaryUri = uri
             val name = viewModel.repo.toolsRunner.getDisplayName(uri)
             primaryName = name
-            if (outputName.isBlank()) {
-                val base = name.substringBeforeLast('.')
-                outputName = when (selectedTool) {
-                    0 -> "${base}_muxed"
-                    1 -> "${base}_trimmed"
-                    2 -> "${base}_audio"
-                    3 -> "${base}_compressed"
-                    4 -> "${base}_decrypted"
-                    else -> base
-                }
+            val base = name.substringBeforeLast('.')
+            outputName = when (selectedTool) {
+                0 -> "${base}_muxed"
+                1 -> "${base}_trimmed"
+                2 -> "${base}_audio"
+                3 -> "${base}_hevc"
+                4 -> "${base}_decrypted"
+                else -> base
             }
         }
     }
@@ -366,6 +399,16 @@ fun ToolsScreen(viewModel: MainViewModel) {
         if (uri != null) {
             subUri = uri
             subName = viewModel.repo.toolsRunner.getDisplayName(uri)
+        }
+    }
+
+    val effectiveSmartConfig = remember(smartConfig, useTargetSizeMode, targetSizeMbText) {
+        if (smartConfig.presetId == CompressPresetId.CUSTOM && useTargetSizeMode) {
+            smartConfig.copy(targetSizeMb = (targetSizeMbText.toIntOrNull() ?: 1500).coerceIn(50, 50000))
+        } else if (smartConfig.presetId == CompressPresetId.CUSTOM) {
+            smartConfig.copy(targetSizeMb = 0)
+        } else {
+            smartConfig
         }
     }
 
@@ -393,14 +436,14 @@ fun ToolsScreen(viewModel: MainViewModel) {
                         onClick = {
                             selectedTool = idx
                             if (primaryName.isNotBlank()) {
-                                val base = primaryName.substringBeforeLast('.')
+                                val cleanBase = primaryName.substringBefore(" (").substringBeforeLast('.')
                                 outputName = when (idx) {
-                                    0 -> "${base}_muxed"
-                                    1 -> "${base}_trimmed"
-                                    2 -> "${base}_audio"
-                                    3 -> "${base}_compressed"
-                                    4 -> "${base}_decrypted"
-                                    else -> base
+                                    0 -> "${cleanBase}_muxed"
+                                    1 -> "${cleanBase}_trimmed"
+                                    2 -> "${cleanBase}_audio"
+                                    3 -> "${cleanBase}_hevc"
+                                    4 -> "${cleanBase}_decrypted"
+                                    else -> cleanBase
                                 }
                             }
                         },
@@ -423,10 +466,10 @@ fun ToolsScreen(viewModel: MainViewModel) {
                 ) {
                     Icon(Icons.Default.FolderOpen, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (selectedTool == 0) "Pick Video" else "Pick File")
+                    Text(if (selectedTool == 0 || selectedTool == 3) "Pick Video" else "Pick File")
                 }
                 Text(
-                    text = primaryName.ifBlank { "No file selected" },
+                    text = primaryName.ifBlank { "No file selected (or tap Compress in Library)" },
                     fontSize = 12.sp,
                     color = if (primaryName.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
@@ -510,12 +553,189 @@ fun ToolsScreen(viewModel: MainViewModel) {
                     }
                 }
 
-                3 -> { // Compress
-                    Spacer(Modifier.height(8.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = compressPreset == "720p", onClick = { compressPreset = "720p" }, label = { Text("720p Balanced") })
-                        FilterChip(selected = compressPreset == "480p", onClick = { compressPreset = "480p" }, label = { Text("480p Compact") })
-                        FilterChip(selected = compressPreset == "same_crf26", onClick = { compressPreset = "same_crf26" }, label = { Text("Keep Resolution (CRF 26)") })
+                3 -> { // Smart Compress (HEVC / HW HEVC / Target Size / Preserves ALL Audio & Subs)
+                    Spacer(Modifier.height(10.dp))
+                    Text("Compression Preset", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        CompressPresetId.entries.forEach { preset ->
+                            FilterChip(
+                                selected = smartConfig.presetId == preset,
+                                onClick = {
+                                    smartConfig = SmartCompressConfig.fromPreset(
+                                        preset = preset,
+                                        deleteOriginal = smartConfig.deleteOriginalAfterVerified
+                                    )
+                                },
+                                label = { Text(preset.label, fontSize = 12.sp) },
+                                enabled = !ts.running
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        smartConfig.presetId.subtitle,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (smartConfig.presetId == CompressPresetId.CUSTOM) {
+                        Spacer(Modifier.height(10.dp))
+                        HorizontalDivider()
+                        Spacer(Modifier.height(8.dp))
+
+                        Text("Video Codec", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            VideoCodecChoice.entries.forEach { codec ->
+                                FilterChip(
+                                    selected = smartConfig.codec == codec,
+                                    onClick = { smartConfig = smartConfig.copy(codec = codec) },
+                                    label = { Text(codec.label, fontSize = 11.sp) },
+                                    enabled = !ts.running
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = !useTargetSizeMode,
+                                onClick = { useTargetSizeMode = false },
+                                label = { Text("Quality (CRF)") },
+                                enabled = !ts.running
+                            )
+                            FilterChip(
+                                selected = useTargetSizeMode,
+                                onClick = { useTargetSizeMode = true },
+                                label = { Text("Target File Size (MB)") },
+                                enabled = !ts.running
+                            )
+                        }
+
+                        if (!useTargetSizeMode) {
+                            Text(
+                                "Quality CRF: ${smartConfig.crf}  (${when {
+                                    smartConfig.crf <= 22 -> "Very High Quality / Larger"
+                                    smartConfig.crf <= 25 -> "Sweet Spot / Near-Lossless"
+                                    smartConfig.crf <= 28 -> "Balanced / Compact"
+                                    else -> "Maximum Compression"
+                                }})",
+                                fontSize = 12.sp
+                            )
+                            Slider(
+                                value = smartConfig.crf.toFloat(),
+                                onValueChange = { smartConfig = smartConfig.copy(crf = it.toInt()) },
+                                valueRange = 18f..32f,
+                                steps = 13,
+                                enabled = !ts.running
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value = targetSizeMbText,
+                                onValueChange = { targetSizeMbText = it.filter { ch -> ch.isDigit() } },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("Target Output Size (MB) — e.g. 1500 for ~1.5 GB") },
+                                singleLine = true,
+                                enabled = !ts.running
+                            )
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Text("Resolution", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "Keep Original", 1080 to "1080p", 720 to "720p", 480 to "480p").forEach { (h, lbl) ->
+                                FilterChip(
+                                    selected = smartConfig.maxHeight == h,
+                                    onClick = { smartConfig = smartConfig.copy(maxHeight = h) },
+                                    label = { Text(lbl, fontSize = 11.sp) },
+                                    enabled = !ts.running
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Text("Encode Speed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("veryfast" to "Very Fast", "fast" to "Fast (Balanced)", "medium" to "Medium (Smallest)").forEach { (sp, lbl) ->
+                                FilterChip(
+                                    selected = smartConfig.speedPreset == sp,
+                                    onClick = { smartConfig = smartConfig.copy(speedPreset = sp) },
+                                    label = { Text(lbl, fontSize = 11.sp) },
+                                    enabled = !ts.running
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Text("Audio", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AudioEncodeChoice.entries.forEach { aud ->
+                                FilterChip(
+                                    selected = smartConfig.audioChoice == aud,
+                                    onClick = { smartConfig = smartConfig.copy(audioChoice = aud) },
+                                    label = { Text(aud.label, fontSize = 11.sp) },
+                                    enabled = !ts.running
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Container:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            FilterChip(
+                                selected = smartConfig.effectiveContainer() == "mkv",
+                                onClick = { smartConfig = smartConfig.copy(container = "mkv") },
+                                label = { Text("MKV (All Subs)") },
+                                enabled = !ts.running
+                            )
+                            FilterChip(
+                                selected = smartConfig.effectiveContainer() == "mp4",
+                                onClick = { smartConfig = smartConfig.copy(container = "mp4") },
+                                label = { Text("MP4") },
+                                enabled = !ts.running && smartConfig.audioChoice != AudioEncodeChoice.OPUS_96
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = smartConfig.keepAllStreams,
+                                onCheckedChange = { smartConfig = smartConfig.copy(keepAllStreams = it) },
+                                enabled = !ts.running
+                            )
+                            Text("Preserve all audio & subtitle tracks", fontSize = 12.sp)
+                        }
+                    }
+
+                    // Safe auto-delete switch when preloaded from Library
+                    ts.preloadedLibraryItem?.let { libItem ->
+                        Spacer(Modifier.height(8.dp))
+                        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "Delete original (${FormatUtils.formatBytes(libItem.sizeBytes)}) after compress",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "Safe: only deletes original AFTER the new compressed file is verified > 0 KB.",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = smartConfig.deleteOriginalAfterVerified,
+                                    onCheckedChange = { smartConfig = smartConfig.copy(deleteOriginalAfterVerified = it) },
+                                    enabled = !ts.running
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -548,12 +768,34 @@ fun ToolsScreen(viewModel: MainViewModel) {
                     onValueChange = { outputName = it },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Output filename (saved to Downloads/MediaToolkit)") },
-                    singleLine = true
+                    singleLine = true,
+                    enabled = !ts.running
                 )
             }
 
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (selectedTool == 3) {
+                    OutlinedButton(
+                        onClick = {
+                            val uri = primaryUri
+                            if (uri == null) {
+                                Toast.makeText(context, "Select a video first.", Toast.LENGTH_SHORT).show()
+                                return@OutlinedButton
+                            }
+                            viewModel.runToolPreviewSample(uri, effectiveSmartConfig)
+                        },
+                        enabled = !ts.running && primaryUri != null
+                    ) {
+                        Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Test 10s Sample")
+                    }
+                }
+
                 Button(
                     onClick = {
                         val uri = primaryUri
@@ -565,7 +807,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
                             0 -> viewModel.runToolRemux(uri, audioUri, subUri, outputName, remuxFormat)
                             1 -> viewModel.runToolTrim(uri, trimStart, trimEnd, trimReencode, outputName)
                             2 -> viewModel.runToolExtractAudio(uri, audioMode, outputName)
-                            3 -> viewModel.runToolCompress(uri, compressPreset, outputName)
+                            3 -> viewModel.runToolSmartCompress(uri, effectiveSmartConfig, outputName, ts.preloadedLibraryItem)
                             4 -> viewModel.runToolDecrypt(uri, decryptKeys, outputName)
                             5 -> viewModel.runToolInspect(uri)
                         }
@@ -591,6 +833,56 @@ fun ToolsScreen(viewModel: MainViewModel) {
                         Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Cancel")
+                    }
+                }
+            }
+
+            // Live background encoding progress bar + speed + ETA
+            if (ts.running && (ts.progress > 0f || ts.progressDetail.isNotBlank())) {
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { (ts.progress / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(8.dp)
+                )
+                if (ts.progressDetail.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        ts.progressDetail,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+
+            // 10-second Quality & Size Preview result card
+            ts.previewResult?.let { prev ->
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("10s Preview Ready", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Text(prev.message, fontSize = 12.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Button(onClick = {
+                            try {
+                                val f = File(prev.previewFilePath)
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, "video/*")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Play 10s Sample"))
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Could not open sample: ${e.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }) {
+                            Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Play 10s Sample")
+                        }
                     }
                 }
             }

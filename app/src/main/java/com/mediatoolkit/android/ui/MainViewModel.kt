@@ -11,6 +11,7 @@ import com.mediatoolkit.android.core.AppUpdateInfo
 import com.mediatoolkit.android.core.AppUpdater
 import com.mediatoolkit.android.core.BatchCommandSplitter
 import com.mediatoolkit.android.core.CommandParser
+import com.mediatoolkit.android.core.CompressPresetId
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.DownloadRepository
 import com.mediatoolkit.android.core.DuplicateMatch
@@ -18,8 +19,11 @@ import com.mediatoolkit.android.core.LibraryMediaItem
 import com.mediatoolkit.android.core.LogSharer
 import com.mediatoolkit.android.core.MediaLibraryManager
 import com.mediatoolkit.android.core.NativeToolStatus
+import com.mediatoolkit.android.core.PreviewSampleResult
+import com.mediatoolkit.android.core.SmartCompressConfig
 import com.mediatoolkit.android.core.StreamProbeResult
 import com.mediatoolkit.android.core.StreamTrack
+import com.mediatoolkit.android.core.ToolRunResult
 import com.mediatoolkit.android.core.TrackPresetRules
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,11 +68,15 @@ data class BatchImportState(
 data class ToolsUiState(
     val running: Boolean = false,
     val activeTool: String = "",
+    val progress: Float = 0f,
+    val progressDetail: String = "",
     val statusMessage: String = "",
     val isError: Boolean = false,
     val logs: List<String> = emptyList(),
     val lastOutputPath: String = "",
-    val lastOutputUri: String = ""
+    val lastOutputUri: String = "",
+    val previewResult: PreviewSampleResult? = null,
+    val preloadedLibraryItem: LibraryMediaItem? = null
 )
 
 data class DownloaderUiState(
@@ -76,6 +84,8 @@ data class DownloaderUiState(
     val saveName: String = "",
     val muxFormat: String = "mp4",
     val autoMux: Boolean = true,
+    val autoCompress: Boolean = false,
+    val compressPresetId: CompressPresetId = CompressPresetId.HEVC_1080_BALANCED,
     val keysText: String = "",
     val headersText: String = "",
     val threadCount: Int = 8,
@@ -109,6 +119,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _ui = MutableStateFlow(
         DownloaderUiState(
             muxFormat = prefs.getString("mux_format", "mp4") ?: "mp4",
+            autoCompress = repo.autoCompressDefault,
+            compressPresetId = runCatching { CompressPresetId.valueOf(repo.defaultCompressPresetId) }
+                .getOrDefault(CompressPresetId.HEVC_1080_BALANCED),
             threadCount = prefs.getInt("thread_count", 8).coerceIn(1, 16),
             retryCount = prefs.getInt("retry_count", 3).coerceIn(0, 15),
             darkTheme = prefs.getBoolean("dark_theme", true),
@@ -458,7 +471,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedVideo = selVid,
             selectedAudios = selAuds,
             selectedSubtitles = selSubs,
-            autoStart = autoStart
+            autoStart = autoStart,
+            autoCompress = state.autoCompress,
+            compressPresetId = state.compressPresetId.name
         )
         _ui.value = state.copy(
             pendingDuplicateConfirm = null,
@@ -468,6 +483,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isStatusError = false
         )
         return true
+    }
+
+    fun updateAutoCompress(enabled: Boolean) {
+        repo.autoCompressDefault = enabled
+        _ui.value = _ui.value.copy(autoCompress = enabled)
+    }
+
+    fun updateDefaultCompressPreset(preset: CompressPresetId) {
+        val safe = if (preset == CompressPresetId.CUSTOM) CompressPresetId.HEVC_1080_BALANCED else preset
+        repo.defaultCompressPresetId = safe.name
+        _ui.value = _ui.value.copy(compressPresetId = safe)
     }
 
     fun dismissDuplicateConfirm() {
@@ -555,7 +581,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         selectedVideo = selVid,
                         selectedAudios = selAuds,
                         selectedSubtitles = selSubs,
-                        autoStart = autoStart
+                        autoStart = autoStart,
+                        autoCompress = defaultState.autoCompress,
+                        compressPresetId = defaultState.compressPresetId.name
                     )
                     added++
                 } catch (_: Exception) {
@@ -579,16 +607,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ── #5 Standalone FFmpeg & mp4decrypt Tools Tab ──────────────────────────────
+    // ── #5 Standalone FFmpeg & mp4decrypt Tools + Smart Compress ─────────────────
 
-    private fun launchTool(title: String, block: suspend ((String) -> Unit, () -> Boolean) -> com.mediatoolkit.android.core.ToolRunResult) {
+    fun preloadLibraryItemForCompress(item: LibraryMediaItem) {
+        _toolsState.value = _toolsState.value.copy(
+            preloadedLibraryItem = item,
+            previewResult = null,
+            statusMessage = "Loaded from Library: ${item.name}",
+            isError = false
+        )
+    }
+
+    fun clearPreloadedLibraryItem() {
+        _toolsState.value = _toolsState.value.copy(preloadedLibraryItem = null)
+    }
+
+    private fun launchTool(title: String, block: suspend ((String) -> Unit, () -> Boolean) -> ToolRunResult) {
         if (_toolsState.value.running) return
         toolCancelFlag.set(false)
+        val keepPreloaded = _toolsState.value.preloadedLibraryItem
+        val keepPreview = _toolsState.value.previewResult
         _toolsState.value = ToolsUiState(
             running = true,
             activeTool = title,
             statusMessage = "Running $title...",
-            logs = listOf("--- Starting $title ---")
+            logs = listOf("--- Starting $title ---"),
+            preloadedLibraryItem = keepPreloaded,
+            previewResult = keepPreview
         )
         activeToolJob = viewModelScope.launch {
             val result = block(
@@ -600,6 +645,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             _toolsState.value = _toolsState.value.copy(
                 running = false,
+                progress = if (result.success) 100f else 0f,
+                progressDetail = "",
                 statusMessage = result.message,
                 isError = !result.success,
                 lastOutputPath = result.outputPath,
@@ -611,14 +658,130 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun runToolPreviewSample(inputUri: Uri, config: SmartCompressConfig) {
+        if (_toolsState.value.running) return
+        toolCancelFlag.set(false)
+        val keepPreloaded = _toolsState.value.preloadedLibraryItem
+        _toolsState.value = ToolsUiState(
+            running = true,
+            activeTool = "10s Sample Preview",
+            statusMessage = "Encoding 10-second quality & size preview...",
+            logs = listOf("--- Starting 10s Sample Preview (${config.summary()}) ---"),
+            preloadedLibraryItem = keepPreloaded,
+            previewResult = null
+        )
+        activeToolJob = viewModelScope.launch {
+            val res = repo.toolsRunner.runPreviewSample(
+                inputUri = inputUri,
+                config = config,
+                onLog = { line ->
+                    val nextLogs = (_toolsState.value.logs + line).takeLast(300)
+                    _toolsState.value = _toolsState.value.copy(logs = nextLogs)
+                },
+                isCanceled = { toolCancelFlag.get() }
+            )
+            _toolsState.value = _toolsState.value.copy(
+                running = false,
+                statusMessage = res.message,
+                isError = !res.success,
+                previewResult = if (res.success) res else null
+            )
+        }
+    }
+
+    fun runToolSmartCompress(
+        inputUri: Uri,
+        config: SmartCompressConfig,
+        outputName: String,
+        originalLibraryItem: LibraryMediaItem?
+    ) {
+        if (_toolsState.value.running) return
+        toolCancelFlag.set(false)
+        val title = outputName.ifBlank { "Smart Compress" }
+        _toolsState.value = ToolsUiState(
+            running = true,
+            activeTool = "Smart Compress (${config.summary()})",
+            progress = 0f,
+            progressDetail = "Staging file & probing streams...",
+            statusMessage = "Running Smart Compress in background (screen-off safe)...",
+            logs = listOf("--- Starting Smart Compress (${config.summary()}) ---"),
+            preloadedLibraryItem = originalLibraryItem,
+            previewResult = _toolsState.value.previewResult
+        )
+
+        repo.beginToolEncodeForeground(
+            title = "Compressing: $title",
+            detail = "Staging file & starting FFmpeg...",
+            onCancel = { cancelActiveTool() }
+        )
+
+        activeToolJob = viewModelScope.launch {
+            var lastNotifEmit = 0L
+            val result = repo.toolsRunner.runSmartCompress(
+                inputUri = inputUri,
+                config = config,
+                outputBaseName = outputName,
+                originalLibraryItem = originalLibraryItem,
+                onLog = { line ->
+                    val nextLogs = (_toolsState.value.logs + line).takeLast(300)
+                    _toolsState.value = _toolsState.value.copy(logs = nextLogs)
+                },
+                onProgress = { upd ->
+                    val summary = upd.summaryLine()
+                    _toolsState.value = _toolsState.value.copy(
+                        progress = upd.percent,
+                        progressDetail = summary
+                    )
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotifEmit >= 650L) {
+                        lastNotifEmit = now
+                        repo.updateToolEncodeForeground(
+                            title = "Compressing: $title",
+                            detail = summary.ifBlank { "Encoding..." },
+                            progress = upd.percent.toInt()
+                        )
+                    }
+                },
+                isCanceled = { toolCancelFlag.get() }
+            )
+
+            repo.endToolEncodeForeground(result, title)
+            _toolsState.value = _toolsState.value.copy(
+                running = false,
+                progress = if (result.success) 100f else 0f,
+                progressDetail = "",
+                statusMessage = result.message,
+                isError = !result.success,
+                lastOutputPath = result.outputPath,
+                lastOutputUri = result.outputUri,
+                preloadedLibraryItem = if (result.success && config.deleteOriginalAfterVerified) null else originalLibraryItem
+            )
+            if (result.success) {
+                refreshLibrary()
+            }
+        }
+    }
+
     fun cancelActiveTool() {
         toolCancelFlag.set(true)
         activeToolJob?.cancel()
-        _toolsState.value = _toolsState.value.copy(running = false, statusMessage = "Canceled.", isError = true)
+        repo.endToolEncodeForeground(ToolRunResult(false, "Canceled"), "Smart Compress")
+        _toolsState.value = _toolsState.value.copy(
+            running = false,
+            progress = 0f,
+            progressDetail = "",
+            statusMessage = "Canceled.",
+            isError = true
+        )
     }
 
     fun clearToolLogs() {
-        _toolsState.value = _toolsState.value.copy(logs = emptyList(), statusMessage = "", isError = false)
+        _toolsState.value = _toolsState.value.copy(
+            logs = emptyList(),
+            statusMessage = "",
+            progressDetail = "",
+            isError = false
+        )
     }
 
     fun runToolRemux(videoUri: Uri, audioUri: Uri?, subUri: Uri?, outputName: String, format: String) {
@@ -636,12 +799,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runToolExtractAudio(inputUri: Uri, mode: String, outputName: String) {
         launchTool("Extract Audio") { onLog, isCanceled ->
             repo.toolsRunner.runExtractAudio(inputUri, mode, outputName, onLog, isCanceled)
-        }
-    }
-
-    fun runToolCompress(inputUri: Uri, preset: String, outputName: String) {
-        launchTool("Compress Video") { onLog, isCanceled ->
-            repo.toolsRunner.runCompress(inputUri, preset, outputName, onLog, isCanceled)
         }
     }
 

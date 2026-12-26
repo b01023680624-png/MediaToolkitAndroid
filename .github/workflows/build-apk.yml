@@ -106,16 +106,15 @@ jobs:
 
           Standalone Android APK (**arm64-v8a**, Android 8.0+) with bundled **FFmpeg 9.1** and **mp4decrypt (Bento4)** — tap to install, no Termux required!
 
-          ### What's New in v1.2.0
-          - **Built-in Library Tab (#8):** Browse saved files in `Downloads/MediaToolkit/` right inside the app with file sizes, dates, search, 1-tap **Play**, **Share**, **Rename**, and **Delete**.
-          - **Batch / Multi-Episode Import + Auto-Select Presets (#7):** Paste multiple URLs or full `N_m3u8DL-RE` / `curl` commands at once with auto-numbering and reusable quality/audio/subtitle presets (also 1-tap **Apply Preset** in the Stream Picker).
-          - **Standalone FFmpeg & mp4decrypt Tools Tab (#5):** Run bundled ARM64 **Remux/Combine**, **Trim/Cut**, **Extract Audio (M4A/MP3)**, **Compress Video**, **mp4decrypt**, and **Inspect Media** on local files.
-          - **Queue Automation & Wi-Fi Only Mode (#4):** Configurable 1–3 simultaneous downloads, **Pause All / Resume All / Retry Failed**, Up/Down queue reordering, and a **Wi-Fi Only** toggle that auto-pauses on mobile data and resumes on Wi-Fi.
-          - **Notification Controls & Finish Alerts (#3):** Live **Pause / Resume** actions right in the notification bar, plus a **Download Complete** alert with **Play** and **Share** buttons.
-          - **One-Tap Redacted "Send Log" (#2):** Upload redacted diagnostic logs to `paste.rs` in 1 tap (auto-strips cookies, headers, DRM keys, and expiring URL tokens) or share via Android Share Sheet.
-          - **Faster & More Resilient Downloader (#1):** Raised HTTP connection pool (`maxRequestsPerHost = 24`), fast-fail VPN timeout/backoff, Android `WifiLock` alongside CPU `WakeLock`, and a 1-tap **Unrestricted Battery** helper in Settings.
+          ### What's New in v1.3.0 (Smart Re-Encoder & Compression Suite)
+          - **Smart Compress (Tools Tab):** Re-encode large H.264 `.mkv`/`.mp4` downloads with **HEVC 1080p Balanced** (~65–72% smaller), **HEVC 1080p High Quality**, **Hardware HEVC (Fast)** with automatic `libx265` fallback, **HEVC 720p Compact**, **H.264 Universal**, or **Custom** (CRF slider OR **Target File Size in MB**, audio Copy/AAC/Opus, resolution, speed preset).
+          - **Preserves ALL Audio & Subtitle Tracks:** Uses `-map 0:v:0 -map 0:a? -map 0:s? -c:a copy -c:s copy` by default in `.mkv` so multi-language audio and WebVTT/SRT subtitles stay 100% intact.
+          - **10-Second Quality & Size Preview:** Tap **Test 10s Sample** to encode a quick 10s clip from the middle of the movie, see the **estimated final movie size & % saved**, and **Play 10s Sample** before committing to a full encode.
+          - **Background Foreground Service + Live Progress & ETA:** Runs long 2-hour+ encodes safely with the screen off, showing live `%`, elapsed/total time, encode speed (`x`), ETA, and a **Cancel Encode** button right in the notification bar.
+          - **1-Tap "Compress" from Library:** Tap **Compress** on any saved video in the **Library** tab to pre-load it into Smart Compress, with an optional safe **"Delete original after verified compress"** toggle.
+          - **Auto-Compress After Download:** Optional toggle on the Download tab & Settings to automatically shrink finished downloads using your chosen HEVC preset.
 
-          > **Updating from `v1.1.0`?** Tap **Update** inside MediaToolkit to install directly in place — no uninstall needed!
+          > **Updating from `v1.1.0` or `v1.2.0`?** Tap **Update** inside MediaToolkit to install `v1.3.0` directly in place!
 
           **Commit:** `__SHA__`
           EOF

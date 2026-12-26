@@ -266,13 +266,15 @@ data class DownloadJobState(
     val saveName: String,
     val muxFormat: String,
     val autoMux: Boolean,
+    val autoCompress: Boolean = false,
+    val compressPresetId: String = CompressPresetId.HEVC_1080_BALANCED.name,
     val threadCount: Int,
     val retryCount: Int,
     val tracks: List<TrackTask>,
     val status: JobStatus = JobStatus.QUEUED,
     val progress: Float = 0f,
     val detail: String = "Waiting in queue...",
-    val activePhase: String = "", // "" | "downloading" | "merging" | "decrypting" | "muxing"
+    val activePhase: String = "", // "" | "downloading" | "merging" | "decrypting" | "muxing" | "compressing"
     val speedBytesPerSec: Long = 0L,
     val downloadedBytes: Long = 0L,
     val etaSeconds: Long = 0L,
@@ -284,13 +286,14 @@ data class DownloadJobState(
     val createdAt: String = ""
 ) {
     val isCriticalPhase: Boolean
-        get() = status == JobStatus.RUNNING && activePhase in setOf("merging", "decrypting", "muxing")
+        get() = status == JobStatus.RUNNING && activePhase in setOf("merging", "decrypting", "muxing", "compressing")
 
     val criticalPhaseLabel: String
         get() = when (activePhase) {
             "merging" -> "Merging"
             "decrypting" -> "Decrypting"
             "muxing" -> "Muxing"
+            "compressing" -> "Compressing"
             else -> ""
         }
 

@@ -87,7 +87,7 @@ class DownloadEngine(
         }
     }
 
-    private fun checkAvailableStorageBytes(): Long {
+    fun checkAvailableStorageBytes(): Long {
         return try {
             val stat = StatFs(context.filesDir.absolutePath)
             stat.availableBytes
@@ -436,9 +436,69 @@ class DownloadEngine(
             )
         }
 
-        val outExt = stagedFinal.extension.ifBlank { fmt }
+        var exportSource: File = stagedFinal
+        val isVideoCandidate = stagedFinal.extension.lowercase() in setOf("mp4", "mkv", "ts", "mov", "webm")
+        if (job.autoCompress && isVideoCandidate) {
+            val presetEnum = try {
+                CompressPresetId.valueOf(job.compressPresetId)
+            } catch (_: Exception) {
+                CompressPresetId.HEVC_1080_BALANCED
+            }
+            val compressCfg = SmartCompressConfig.fromPreset(presetEnum)
+            val compExt = compressCfg.effectiveContainer()
+            val compOut = File(wsDir, "${safeName}_compressed.$compExt")
+            val origBytes = stagedFinal.length()
+
+            job = job.copy(
+                activePhase = "compressing",
+                speedBytesPerSec = 0L,
+                etaSeconds = 0L,
+                detail = "Compressing (${compressCfg.summary()})..."
+            )
+            onStateUpdate(job)
+            onLog("--- Auto-Compressing ${FormatUtils.formatBytes(origBytes)} with ${compressCfg.summary()} ---")
+
+            val toolsRunner = MediaToolsRunner(context, nativeTools, this@DownloadEngine)
+            var lastEmit = 0L
+            val compOk = toolsRunner.runSmartCompressOnLocalFile(
+                inputFile = stagedFinal,
+                outputFile = compOut,
+                config = compressCfg,
+                onLog = onLog,
+                onProgress = { upd ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmit >= 750L) {
+                        lastEmit = now
+                        job = job.copy(
+                            activePhase = "compressing",
+                            progress = upd.percent.coerceIn(0f, 99f),
+                            etaSeconds = upd.etaSeconds,
+                            downloadedBytes = upd.outSizeBytes,
+                            detail = "Compressing: ${upd.summaryLine()}"
+                        )
+                        onStateUpdate(job)
+                    }
+                },
+                isCanceled = isStopped
+            )
+            if (isStopped()) throw CancellationException("Paused")
+            if (compOk && compOut.isFile && compOut.length() > 0L) {
+                val savedPct = if (origBytes > 0L) {
+                    (((origBytes - compOut.length()).toDouble() / origBytes.toDouble()) * 100.0).toInt()
+                } else 0
+                onLog(
+                    "Auto-Compress done: ${FormatUtils.formatBytes(origBytes)} -> ${FormatUtils.formatBytes(compOut.length())}" +
+                        if (savedPct > 0) " ($savedPct% smaller) ✓" else " ✓"
+                )
+                exportSource = compOut
+            } else {
+                onLog("WARN: Auto-Compress failed — exporting original lossless muxed file instead so your download is preserved.")
+            }
+        }
+
+        val outExt = exportSource.extension.ifBlank { fmt }
         val displayFileName = "$safeName.$outExt"
-        val (exportedPath, exportedUri, exportedBytes) = exportToPublicDownloads(stagedFinal, displayFileName)
+        val (exportedPath, exportedUri, exportedBytes) = exportToPublicDownloads(exportSource, displayFileName)
         if (exportedBytes <= 0L) {
             return@withContext job.copy(
                 tracks = updatedTracks.toList(),

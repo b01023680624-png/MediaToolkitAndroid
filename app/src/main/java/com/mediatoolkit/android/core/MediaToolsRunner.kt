@@ -221,46 +221,274 @@ class MediaToolsRunner(
         }
     }
 
-    suspend fun runCompress(
-        inputUri: Uri,
-        preset: String, // "720p" | "480p" | "same_crf26"
-        outputBaseName: String,
+    // Reuse the staged local copy when user runs "Test 10s Sample" followed by full "Smart Compress"
+    // on the same 4+ GB video, avoiding copying gigabytes twice.
+    @Volatile
+    private var cachedStageUri: String = ""
+    @Volatile
+    private var cachedStageFile: File? = null
+
+    fun clearStagedCache() {
+        cachedStageUri = ""
+        try {
+            cachedStageFile?.parentFile?.deleteRecursively()
+        } catch (_: Exception) {
+        }
+        cachedStageFile = null
+    }
+
+    private fun stageUriCached(uri: Uri, onLog: (String) -> Unit): File {
+        val uriStr = uri.toString()
+        val existing = cachedStageFile
+        if (cachedStageUri == uriStr && existing != null && existing.isFile && existing.length() > 0L) {
+            onLog("Using already-staged local copy (${FormatUtils.formatBytes(existing.length())})...")
+            return existing
+        }
+        clearStagedCache()
+        val dir = File(context.cacheDir, "mtk_stage_cache").apply { mkdirs() }
+        val display = getDisplayName(uri)
+        onLog("Staging $display for native FFmpeg...")
+        val f = stageUriToFile(uri, dir, "staged_input")
+        onLog("Staged ${FormatUtils.formatBytes(f.length())} ✓")
+        cachedStageUri = uriStr
+        cachedStageFile = f
+        return f
+    }
+
+    suspend fun probeMedia(inputFile: File): MediaProbeSummary = withContext(Dispatchers.IO) {
+        val lines = mutableListOf<String>()
+        try {
+            nativeTools.runProcess(
+                nativeTools.ffmpegBinary,
+                listOf("-hide_banner", "-i", inputFile.absolutePath),
+                onLog = { lines += it },
+                isCanceled = { false }
+            )
+        } catch (_: Exception) {
+        }
+        SmartEncoder.parseInspectOutput(lines)
+    }
+
+    /**
+     * Runs SmartEncoder on a local File (used by both Tools -> Smart Compress AND post-download Auto-Compress).
+     * Automatically falls back from Hardware HEVC to fast libx265 if MediaCodec CLI is unavailable.
+     */
+    suspend fun runSmartCompressOnLocalFile(
+        inputFile: File,
+        outputFile: File,
+        config: SmartCompressConfig,
         onLog: (String) -> Unit,
+        onProgress: (EncodeProgressUpdate) -> Unit,
+        isCanceled: () -> Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val probe = probeMedia(inputFile)
+        onLog(
+            "Source: ${probe.videoCodec.ifBlank { "video" }} ${probe.width}x${probe.height} • " +
+                "${probe.formattedDuration()} • ${FormatUtils.formatBytes(inputFile.length())} • " +
+                "${probe.audioStreams} audio, ${probe.subtitleStreams} sub(s)"
+        )
+
+        suspend fun attemptEncode(useHw: Boolean): Boolean {
+            if (outputFile.exists()) outputFile.delete()
+            val args = SmartEncoder.buildFfmpegArgs(
+                inputFile = inputFile,
+                outputFile = outputFile,
+                config = config,
+                probe = probe,
+                useHardwareEncoder = useHw
+            )
+            onLog("Running FFmpeg (${if (useHw) "Hardware HEVC" else config.codec.label}) -> ${outputFile.name}...")
+            val code = nativeTools.runProcess(
+                bin = nativeTools.ffmpegBinary,
+                args = args,
+                onLog = { line ->
+                    val upd = SmartEncoder.parseProgressLine(line, probe.durationSec)
+                    if (upd != null) {
+                        onProgress(upd)
+                    } else if (!line.startsWith("frame=")) {
+                        onLog(line)
+                    }
+                },
+                isCanceled = isCanceled
+            )
+            if (isCanceled()) {
+                outputFile.delete()
+                return false
+            }
+            return code == 0 && outputFile.isFile && outputFile.length() > 0L
+        }
+
+        if (config.codec == VideoCodecChoice.HW_HEVC) {
+            val hwOk = attemptEncode(useHw = true)
+            if (hwOk || isCanceled()) return@withContext hwOk
+            onLog("Hardware HEVC encoder unavailable in CLI mode on this device — switching cleanly to fast libx265...")
+        }
+        attemptEncode(useHw = false)
+    }
+
+    suspend fun runPreviewSample(
+        inputUri: Uri,
+        config: SmartCompressConfig,
+        onLog: (String) -> Unit,
+        isCanceled: () -> Boolean
+    ): PreviewSampleResult = withContext(Dispatchers.IO) {
+        try {
+            val inFile = stageUriCached(inputUri, onLog)
+            val originalBytes = inFile.length()
+            val probe = probeMedia(inFile)
+            val sampleDur = if (probe.durationSec > 12.0) 10.0 else (probe.durationSec * 0.5).coerceAtLeast(3.0)
+            val sampleStart = if (probe.durationSec > 35.0) probe.durationSec * 0.35 else 0.0
+
+            val previewDir = File(context.cacheDir, "previews").apply { mkdirs() }
+            previewDir.listFiles()?.forEach { it.delete() }
+            val ext = config.effectiveContainer()
+            val outFile = File(previewDir, "sample_${System.currentTimeMillis()}.$ext")
+
+            onLog(
+                "Encoding ${sampleDur.toInt()}s sample starting at ${FormatUtils.formatEta(sampleStart.toLong()).ifBlank { "00:00" }} " +
+                    "(${config.summary()})..."
+            )
+
+            suspend fun trySample(useHw: Boolean): Boolean {
+                if (outFile.exists()) outFile.delete()
+                val args = SmartEncoder.buildFfmpegArgs(
+                    inputFile = inFile,
+                    outputFile = outFile,
+                    config = config,
+                    probe = probe,
+                    useHardwareEncoder = useHw,
+                    sampleStartSec = sampleStart,
+                    sampleDurationSec = sampleDur
+                )
+                val code = nativeTools.runProcess(nativeTools.ffmpegBinary, args, onLog, isCanceled)
+                return !isCanceled() && code == 0 && outFile.isFile && outFile.length() > 0L
+            }
+
+            var ok = if (config.codec == VideoCodecChoice.HW_HEVC) {
+                val hw = trySample(true)
+                if (!hw && !isCanceled()) {
+                    onLog("Hardware HEVC sample unavailable — testing fast libx265 fallback...")
+                    trySample(false)
+                } else hw
+            } else {
+                trySample(false)
+            }
+
+            if (isCanceled()) return@withContext PreviewSampleResult(false, "Preview canceled.")
+            if (!ok) return@withContext PreviewSampleResult(false, "Could not encode 10s sample — check logs.")
+
+            val sampleBytes = outFile.length()
+            val estFull = SmartEncoder.estimateFullSizeFromSample(sampleBytes, sampleDur, probe.durationSec)
+            val savingsPct = if (originalBytes > 0L && estFull > 0L) {
+                (((originalBytes - estFull).toDouble() / originalBytes.toDouble()) * 100.0).toInt().coerceIn(-100, 99)
+            } else 0
+
+            val msg = if (estFull > 0L) {
+                "10s sample ready (${FormatUtils.formatBytes(sampleBytes)}) • Estimated full size: ~${FormatUtils.formatBytes(estFull)} " +
+                    "(from ${FormatUtils.formatBytes(originalBytes)}, ${if (savingsPct >= 0) "$savingsPct% smaller" else "${-savingsPct}% larger"})"
+            } else {
+                "10s sample ready (${FormatUtils.formatBytes(sampleBytes)})"
+            }
+            onLog("$msg ✓")
+            PreviewSampleResult(
+                success = true,
+                message = msg,
+                previewFilePath = outFile.absolutePath,
+                sampleSizeBytes = sampleBytes,
+                estimatedFullBytes = estFull,
+                originalBytes = originalBytes,
+                estimatedSavingsPct = savingsPct
+            )
+        } catch (e: Exception) {
+            onLog("ERROR: ${e.message}")
+            PreviewSampleResult(false, e.message ?: "Preview failed")
+        }
+    }
+
+    suspend fun runSmartCompress(
+        inputUri: Uri,
+        config: SmartCompressConfig,
+        outputBaseName: String,
+        originalLibraryItem: LibraryMediaItem?,
+        onLog: (String) -> Unit,
+        onProgress: (EncodeProgressUpdate) -> Unit,
         isCanceled: () -> Boolean
     ): ToolRunResult = withContext(Dispatchers.IO) {
         val workDir = newWorkDir()
         try {
-            onLog("Staging input video...")
-            val inFile = stageUriToFile(inputUri, workDir, "comp_in")
+            val inFile = stageUriCached(inputUri, onLog)
+            val origBytes = inFile.length()
+            val freeBytes = engine.checkAvailableStorageBytes()
+            if (freeBytes < origBytes / 2 + 256L * 1024L * 1024L) {
+                return@withContext ToolRunResult(
+                    false,
+                    "Low free storage (${FormatUtils.formatBytes(freeBytes)} free). Free up space before re-encoding."
+                )
+            }
+
+            val ext = config.effectiveContainer()
             val safeName = CommandParser.sanitizeFilename(outputBaseName)
                 .ifBlank { "compressed_${System.currentTimeMillis() / 1000}" }
-            val outFile = File(workDir, "$safeName.mp4")
+            val outFile = File(workDir, "$safeName.$ext")
 
-            val args = mutableListOf("-hide_banner", "-y", "-i", inFile.absolutePath)
-            when (preset) {
-                "720p" -> args += listOf("-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "128k")
-                "480p" -> args += listOf("-vf", "scale=-2:'min(480,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "96k")
-                else -> args += listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "128k")
-            }
-            args += listOf("-movflags", "+faststart", outFile.absolutePath)
+            val ok = runSmartCompressOnLocalFile(
+                inputFile = inFile,
+                outputFile = outFile,
+                config = config,
+                onLog = onLog,
+                onProgress = onProgress,
+                isCanceled = isCanceled
+            )
+            if (isCanceled()) return@withContext ToolRunResult(false, "Encoding canceled.")
+            if (!ok) return@withContext ToolRunResult(false, "Smart Compress failed — check tool logs.")
 
-            onLog("Compressing video ($preset) -> $safeName.mp4...")
-            val code = nativeTools.runProcess(nativeTools.ffmpegBinary, args, onLog, isCanceled)
-            if (isCanceled()) return@withContext ToolRunResult(false, "Canceled.")
-            if (code != 0 || !outFile.isFile || outFile.length() <= 0L) {
-                return@withContext ToolRunResult(false, "Compression failed (exit code $code).")
-            }
-
-            val (path, uriStr, bytes) = engine.exportToPublicDownloads(outFile, "$safeName.mp4")
+            val (path, uriStr, bytes) = engine.exportToPublicDownloads(outFile, "$safeName.$ext")
             if (bytes <= 0L) return@withContext ToolRunResult(false, "Export verification failed (0 KB).")
-            onLog("Saved -> $path (${FormatUtils.formatBytes(bytes)}) ✓")
-            ToolRunResult(true, "Compressed -> $safeName.mp4 (${FormatUtils.formatBytes(bytes)})", path, uriStr, bytes)
+
+            val savedPct = if (origBytes > 0L) {
+                (((origBytes - bytes).toDouble() / origBytes.toDouble()) * 100.0).toInt()
+            } else 0
+            val savedNote = if (savedPct > 0) " — $savedPct% smaller!" else ""
+
+            var deletedNote = ""
+            if (config.deleteOriginalAfterVerified && originalLibraryItem != null) {
+                val deleted = MediaLibraryManager.deleteMedia(context, originalLibraryItem)
+                if (deleted) {
+                    deletedNote = " (original deleted ✓)"
+                    onLog("Verified new file > 0 KB and safely deleted original: ${originalLibraryItem.name}")
+                }
+            }
+
+            clearStagedCache()
+            onLog("Saved -> $path (${FormatUtils.formatBytes(bytes)}$savedNote)$deletedNote ✓")
+            ToolRunResult(
+                success = true,
+                message = "Saved $safeName.$ext (${FormatUtils.formatBytes(bytes)} from ${FormatUtils.formatBytes(origBytes)}$savedNote)$deletedNote",
+                outputPath = path,
+                outputUri = uriStr,
+                outputSizeBytes = bytes
+            )
         } catch (e: Exception) {
             onLog("ERROR: ${e.message}")
-            ToolRunResult(false, e.message ?: "Compression failed")
+            ToolRunResult(false, e.message ?: "Smart Compress failed")
         } finally {
             workDir.deleteRecursively()
         }
+    }
+
+    suspend fun runCompress(
+        inputUri: Uri,
+        preset: String, // legacy wrapper
+        outputBaseName: String,
+        onLog: (String) -> Unit,
+        isCanceled: () -> Boolean
+    ): ToolRunResult {
+        val cfg = when (preset) {
+            "720p" -> SmartCompressConfig.fromPreset(CompressPresetId.HEVC_720_COMPACT)
+            "480p" -> SmartCompressConfig.fromPreset(CompressPresetId.CUSTOM).copy(maxHeight = 480, crf = 26)
+            else -> SmartCompressConfig.fromPreset(CompressPresetId.HEVC_1080_BALANCED)
+        }
+        return runSmartCompress(inputUri, cfg, outputBaseName, null, onLog, {}, isCanceled)
     }
 
     suspend fun runLocalDecrypt(

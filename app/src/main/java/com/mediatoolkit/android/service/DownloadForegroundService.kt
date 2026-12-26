@@ -65,13 +65,18 @@ class DownloadForegroundService : Service() {
                 DownloadRepository.getInstance(applicationContext).resumeAll()
                 return START_NOT_STICKY
             }
+            ACTION_CANCEL_ENCODE -> {
+                DownloadRepository.getInstance(applicationContext).cancelActiveToolEncode()
+                return START_NOT_STICKY
+            }
         }
 
         val title = intent?.getStringExtra("title") ?: "Downloading stream..."
         val detail = intent?.getStringExtra("detail") ?: "Starting..."
         val progress = intent?.getIntExtra("progress", 0) ?: 0
         val isPaused = intent?.getBooleanExtra("paused", false) ?: false
-        val notif = buildNotification(this, title, detail, progress, isPaused)
+        val isEncode = intent?.getBooleanExtra("is_encode", false) ?: false
+        val notif = buildNotification(this, title, detail, progress, isPaused, isEncode)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -98,6 +103,7 @@ class DownloadForegroundService : Service() {
         const val NOTIF_ID = 1001
         const val ACTION_PAUSE_ALL = "com.mediatoolkit.android.action.PAUSE_ALL"
         const val ACTION_RESUME_ALL = "com.mediatoolkit.android.action.RESUME_ALL"
+        const val ACTION_CANCEL_ENCODE = "com.mediatoolkit.android.action.CANCEL_ENCODE"
         private val completedNotifSeq = AtomicInteger(2000)
 
         fun ensureChannels(context: Context) {
@@ -106,10 +112,10 @@ class DownloadForegroundService : Service() {
                 if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                     val ch = NotificationChannel(
                         CHANNEL_ID,
-                        "Active Downloads",
+                        "Active Downloads & Encoding",
                         NotificationManager.IMPORTANCE_LOW
                     ).apply {
-                        description = "Live progress for stream downloads, decryption, and muxing"
+                        description = "Live progress for stream downloads, decryption, muxing, and re-encoding"
                     }
                     nm.createNotificationChannel(ch)
                 }
@@ -119,7 +125,7 @@ class DownloadForegroundService : Service() {
                         "Completed Downloads",
                         NotificationManager.IMPORTANCE_DEFAULT
                     ).apply {
-                        description = "Alerts when a video finishes downloading with Play and Share buttons"
+                        description = "Alerts when a video finishes downloading or encoding with Play and Share buttons"
                     }
                     nm.createNotificationChannel(chDone)
                 }
@@ -131,7 +137,8 @@ class DownloadForegroundService : Service() {
             title: String,
             detail: String,
             progress: Int,
-            isPaused: Boolean = false
+            isPaused: Boolean = false,
+            isEncode: Boolean = false
         ): Notification {
             ensureChannels(context)
             val openIntent = Intent(context, MainActivity::class.java).apply {
@@ -154,7 +161,18 @@ class DownloadForegroundService : Service() {
                 .setContentIntent(pending)
                 .setProgress(100, progress.coerceIn(0, 100), progress <= 0 && !isPaused)
 
-            if (isPaused) {
+            if (isEncode) {
+                val cancelIntent = Intent(context, DownloadForegroundService::class.java).apply {
+                    action = ACTION_CANCEL_ENCODE
+                }
+                val cancelPending = PendingIntent.getService(
+                    context,
+                    103,
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel Encode", cancelPending)
+            } else if (isPaused) {
                 val resumeIntent = Intent(context, DownloadForegroundService::class.java).apply {
                     action = ACTION_RESUME_ALL
                 }
@@ -186,11 +204,12 @@ class DownloadForegroundService : Service() {
             title: String,
             detail: String,
             progress: Int,
-            isPaused: Boolean = false
+            isPaused: Boolean = false,
+            isEncode: Boolean = false
         ) {
             try {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIF_ID, buildNotification(context, title, detail, progress, isPaused))
+                nm.notify(NOTIF_ID, buildNotification(context, title, detail, progress, isPaused, isEncode))
             } catch (_: Exception) {
             }
         }

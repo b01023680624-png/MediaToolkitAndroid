@@ -76,6 +76,79 @@ class DownloadRepository private constructor(private val appContext: Context) {
             scheduleNext()
         }
 
+    @Volatile
+    var autoCompressDefault: Boolean = prefs.getBoolean("auto_compress_default", false)
+        set(value) {
+            field = value
+            prefs.edit().putBoolean("auto_compress_default", value).apply()
+        }
+
+    @Volatile
+    var defaultCompressPresetId: String =
+        prefs.getString("default_compress_preset", CompressPresetId.HEVC_1080_BALANCED.name)
+            ?: CompressPresetId.HEVC_1080_BALANCED.name
+        set(value) {
+            field = value
+            prefs.edit().putString("default_compress_preset", value).apply()
+        }
+
+    @Volatile
+    private var toolEncodeRunning: Boolean = false
+    @Volatile
+    private var activeToolCancelCallback: (() -> Unit)? = null
+
+    fun beginToolEncodeForeground(title: String, detail: String, onCancel: () -> Unit) {
+        toolEncodeRunning = true
+        activeToolCancelCallback = onCancel
+        if (activeCoroutines.isEmpty()) {
+            try {
+                val intent = Intent(appContext, DownloadForegroundService::class.java).apply {
+                    putExtra("title", title)
+                    putExtra("detail", detail)
+                    putExtra("progress", 0)
+                    putExtra("paused", false)
+                    putExtra("is_encode", true)
+                }
+                ContextCompat.startForegroundService(appContext, intent)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun updateToolEncodeForeground(title: String, detail: String, progress: Int) {
+        if (activeCoroutines.isEmpty() && toolEncodeRunning) {
+            DownloadForegroundService.updateNotification(
+                context = appContext,
+                title = title,
+                detail = detail,
+                progress = progress,
+                isPaused = false,
+                isEncode = true
+            )
+        }
+    }
+
+    fun endToolEncodeForeground(result: ToolRunResult, title: String) {
+        toolEncodeRunning = false
+        activeToolCancelCallback = null
+        if (result.success && result.outputPath.isNotBlank()) {
+            DownloadForegroundService.showCompletedNotification(
+                context = appContext,
+                title = title,
+                detail = result.message,
+                outputPath = result.outputPath,
+                outputUri = result.outputUri
+            )
+        }
+        if (activeCoroutines.isEmpty()) {
+            DownloadForegroundService.stopService(appContext)
+        }
+    }
+
+    fun cancelActiveToolEncode() {
+        activeToolCancelCallback?.invoke()
+    }
+
     init {
         loadPersistedJobs()
         for (j in _jobs.value) {
@@ -327,7 +400,9 @@ class DownloadRepository private constructor(private val appContext: Context) {
         selectedVideo: StreamTrack?,
         selectedAudios: List<StreamTrack>,
         selectedSubtitles: List<StreamTrack>,
-        autoStart: Boolean = true
+        autoStart: Boolean = true,
+        autoCompress: Boolean = false,
+        compressPresetId: String = defaultCompressPresetId
     ): DownloadJobState {
         val jobId = UUID.randomUUID().toString().take(8)
         val tracks = buildTrackTasks(sourceUrl, selectedVideo, selectedAudios, selectedSubtitles)
@@ -351,6 +426,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
             saveName = cleanName,
             muxFormat = if (muxFormat.equals("mkv", true)) "mkv" else "mp4",
             autoMux = autoMux,
+            autoCompress = autoCompress,
+            compressPresetId = compressPresetId,
             threadCount = threadCount.coerceIn(1, 16),
             retryCount = retryCount.coerceIn(0, 15),
             tracks = tracks,
@@ -759,7 +836,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 if (nextQueued) {
                     scheduleNext()
                 }
-                if (activeCoroutines.isEmpty()) {
+                if (activeCoroutines.isEmpty() && !toolEncodeRunning) {
                     DownloadForegroundService.stopService(appContext)
                 }
             }
@@ -792,6 +869,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 obj.put("saveName", job.saveName)
                 obj.put("muxFormat", job.muxFormat)
                 obj.put("autoMux", job.autoMux)
+                obj.put("autoCompress", job.autoCompress)
+                obj.put("compressPresetId", job.compressPresetId)
                 obj.put("threadCount", job.threadCount)
                 obj.put("retryCount", job.retryCount)
                 val persistedStatus = if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
@@ -871,7 +950,9 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     saveName = o.optString("saveName", o.getString("title")),
                     muxFormat = o.optString("muxFormat", "mp4"),
                     autoMux = o.optBoolean("autoMux", true),
-                    threadCount = o.optInt("threadCount", 6),
+                    autoCompress = o.optBoolean("autoCompress", false),
+                    compressPresetId = o.optString("compressPresetId", CompressPresetId.HEVC_1080_BALANCED.name),
+                    threadCount = o.optInt("threadCount", 8),
                     retryCount = o.optInt("retryCount", 3),
                     tracks = tracks,
                     status = runCatching { JobStatus.valueOf(o.optString("status", "PAUSED")) }.getOrDefault(JobStatus.PAUSED),

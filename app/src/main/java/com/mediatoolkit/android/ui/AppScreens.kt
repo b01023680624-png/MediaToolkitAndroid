@@ -104,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mediatoolkit.android.BuildConfig
 import com.mediatoolkit.android.core.AppUpdater
+import com.mediatoolkit.android.core.CompressPresetId
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.JobStatus
@@ -204,7 +205,13 @@ fun MediaToolkitApp(viewModel: MainViewModel) {
                         onOpenBatch = { showBatchModal = true }
                     )
                     1 -> QueueScreen(jobs = jobs, viewModel = viewModel)
-                    2 -> LibraryScreen(viewModel = viewModel)
+                    2 -> LibraryScreen(
+                        viewModel = viewModel,
+                        onCompressItem = { item ->
+                            viewModel.preloadLibraryItemForCompress(item)
+                            currentTab = 3
+                        }
+                    )
                     3 -> ToolsScreen(viewModel = viewModel)
                     4 -> SettingsScreen(ui = ui, viewModel = viewModel)
                 }
@@ -525,6 +532,22 @@ fun DownloadScreen(
                 Spacer(Modifier.weight(1f))
                 Text("Auto-Mux", fontSize = 13.sp)
                 Switch(checked = ui.autoMux, onCheckedChange = { viewModel.updateAutoMux(it) })
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-Compress After Download", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Preset: ${ui.compressPresetId.label} (keeps all audio & subs)",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = ui.autoCompress, onCheckedChange = { viewModel.updateAutoCompress(it) })
             }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -1447,6 +1470,7 @@ fun UpdateLinkModal(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
     val context = LocalContext.current
@@ -1680,6 +1704,46 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                 onChange = { viewModel.updatePresetRules(it) }
             )
         }
+
+        // Smart Re-Encoder / Auto-Compress Settings Card
+        SectionCard(title = "Auto-Compress After Download (Smart HEVC)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-Compress New Downloads", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Automatically shrink finished downloads in the background while preserving all audio & subtitle tracks.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = ui.autoCompress, onCheckedChange = { viewModel.updateAutoCompress(it) })
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("Default Compression Preset", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                CompressPresetId.entries.filter { it != CompressPresetId.CUSTOM }.forEach { preset ->
+                    FilterChip(
+                        selected = ui.compressPresetId == preset,
+                        onClick = { viewModel.updateDefaultCompressPreset(preset) },
+                        label = { Text(preset.label, fontSize = 11.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                ui.compressPresetId.subtitle,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -1709,7 +1773,7 @@ private fun StatusChip(status: JobStatus, activePhase: String) {
     } else status.label
 
     val (bg, fg) = when {
-        status == JobStatus.RUNNING && activePhase in setOf("merging", "decrypting", "muxing") ->
+        status == JobStatus.RUNNING && activePhase in setOf("merging", "decrypting", "muxing", "compressing") ->
             MaterialTheme.colorScheme.tertiary to MaterialTheme.colorScheme.onPrimary
         status == JobStatus.COMPLETED ->
             MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
