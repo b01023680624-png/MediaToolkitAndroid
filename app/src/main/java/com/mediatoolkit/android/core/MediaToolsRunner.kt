@@ -298,14 +298,11 @@ class MediaToolsRunner(
         )
 
         fun buildAttempts(): List<EncodeAttempt> = when (config.codec) {
-            VideoCodecChoice.HW_HEVC -> buildList {
-                if (config.cinemaSharpTuning) {
-                    add(EncodeAttempt("Hardware HEVC VBR + B-frames + BT.709 VUI", "hevc_mediacodec", use10Bit = false, hwBFrames = true, applyHevcBsf = true))
-                }
-                add(EncodeAttempt("Hardware HEVC VBR + BT.709 VUI", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = true))
-                add(EncodeAttempt("Hardware HEVC VBR", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = false))
-                add(EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false, applyHevcBsf = false))
-            }
+            VideoCodecChoice.HW_HEVC -> listOf(
+                EncodeAttempt("Hardware HEVC VBR + BT.709 VUI", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = true),
+                EncodeAttempt("Hardware HEVC VBR", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = false),
+                EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false, applyHevcBsf = false)
+            )
             VideoCodecChoice.HW_AV1 -> listOf(
                 EncodeAttempt("Hardware AV1 VBR", "av1_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = false),
                 EncodeAttempt("Hardware HEVC fallback", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = true),
@@ -399,14 +396,11 @@ class MediaToolsRunner(
             )
 
             val attempts = when (config.codec) {
-                VideoCodecChoice.HW_HEVC -> buildList {
-                    if (config.cinemaSharpTuning) {
-                        add(SampleAttempt("HW HEVC VBR + B-frames + BT.709 VUI", "hevc_mediacodec", false, true, true))
-                    }
-                    add(SampleAttempt("HW HEVC VBR + BT.709 VUI", "hevc_mediacodec", false, false, true))
-                    add(SampleAttempt("HW HEVC VBR", "hevc_mediacodec", false, false, false))
-                    add(SampleAttempt("x265 fallback", null, false, false, false))
-                }
+                VideoCodecChoice.HW_HEVC -> listOf(
+                    SampleAttempt("HW HEVC VBR + BT.709 VUI", "hevc_mediacodec", false, false, true),
+                    SampleAttempt("HW HEVC VBR", "hevc_mediacodec", false, false, false),
+                    SampleAttempt("x265 fallback", null, false, false, false)
+                )
                 VideoCodecChoice.HW_AV1 -> listOf(
                     SampleAttempt("HW AV1 VBR", "av1_mediacodec", false, false, false),
                     SampleAttempt("HW HEVC fallback", "hevc_mediacodec", false, false, true),

@@ -909,6 +909,10 @@ fun PresetRulesEditor(
     rules: TrackPresetRules,
     onChange: (TrackPresetRules) -> Unit
 ) {
+    val subAll = rules.isAllSubs()
+    val subNone = rules.isSubsDisabled()
+    val subCustom = !subAll && !subNone
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Preferred Video Quality", fontSize = 13.sp, fontWeight = FontWeight.Medium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -937,17 +941,51 @@ fun PresetRulesEditor(
             placeholder = { Text("e.g. en,ar  or  all  (blank = default best)", fontSize = 12.sp) },
             singleLine = true
         )
-        OutlinedTextField(
-            value = rules.preferredSubLangs,
-            onValueChange = { onChange(rules.copy(preferredSubLangs = it)) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Preferred Subtitle Languages (optional)") },
-            placeholder = { Text("e.g. ar,en  or  all  (blank = none)", fontSize = 12.sp) },
-            singleLine = true
-        )
+
+        Text("Subtitles", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterChip(
+                selected = subAll,
+                onClick = { onChange(rules.copy(preferredSubLangs = "all")) },
+                label = { Text("All Subs", fontSize = 12.sp) }
+            )
+            FilterChip(
+                selected = subCustom,
+                onClick = {
+                    val next = if (subCustom) rules.preferredSubLangs else "ar,en"
+                    onChange(rules.copy(preferredSubLangs = next))
+                },
+                label = { Text("Specific Langs", fontSize = 12.sp) }
+            )
+            FilterChip(
+                selected = subNone,
+                onClick = { onChange(rules.copy(preferredSubLangs = "none")) },
+                label = { Text("No Subs", fontSize = 12.sp) }
+            )
+        }
+        if (subCustom) {
+            OutlinedTextField(
+                value = rules.preferredSubLangs,
+                onValueChange = { onChange(rules.copy(preferredSubLangs = it)) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Subtitle Languages (comma-separated)") },
+                placeholder = { Text("e.g. ar,en  or  en,es", fontSize = 12.sp) },
+                singleLine = true
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf("ar,en", "ar", "en", "en,es").forEach { quick ->
+                    FilterChip(
+                        selected = rules.preferredSubLangs.trim().equals(quick, ignoreCase = true),
+                        onClick = { onChange(rules.copy(preferredSubLangs = quick)) },
+                        label = { Text(quick, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BatchImportModal(
     viewModel: MainViewModel,
@@ -956,16 +994,10 @@ fun BatchImportModal(
 ) {
     val context = LocalContext.current
     val ui by viewModel.ui.collectAsState()
+    val draft by viewModel.batchDraft.collectAsState()
     val batch by viewModel.batchState.collectAsState()
 
-    var rawText by remember { mutableStateOf("") }
-    var titlePrefix by remember { mutableStateOf("") }
-    var startNumText by remember { mutableStateOf("1") }
-    var localRules by remember(ui.presetRules) { mutableStateOf(ui.presetRules) }
-    var skipDuplicates by remember { mutableStateOf(true) }
-    var autoStart by remember { mutableStateOf(true) }
-
-    val detectedCount = remember(rawText) { BatchCommandSplitter.splitBatchInput(rawText).size }
+    val detectedCount = remember(draft.rawText) { BatchCommandSplitter.splitBatchInput(draft.rawText).size }
 
     AlertDialog(
         onDismissRequest = { if (!batch.running) onDismiss() },
@@ -974,18 +1006,27 @@ fun BatchImportModal(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 500.dp)
+                    .heightIn(max = 520.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(
+                        "Auto-saved draft & settings • ${ui.presetRules.summary()} • ${draft.muxFormat.uppercase()}",
+                        modifier = Modifier.fillMaxWidth().padding(8.dp),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
                 Text(
-                    "Paste multiple .m3u8 / .mpd URLs or full N_m3u8DL-RE / curl commands (separated by lines or blank lines). Each item is probed and matched to your preset automatically.",
+                    "Paste multiple .m3u8 / .mpd URLs or full N_m3u8DL-RE / curl commands (separated by lines or blank lines). Links, quality, subtitles & container are saved automatically.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
-                    value = rawText,
-                    onValueChange = { rawText = it },
+                    value = draft.rawText,
+                    onValueChange = { v -> viewModel.updateBatchDraft { it.copy(rawText = v) } },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Links or Commands ($detectedCount detected)") },
                     placeholder = { Text("https://.../ep01.m3u8\nhttps://.../ep02.m3u8\n...", fontSize = 12.sp) },
@@ -998,7 +1039,12 @@ fun BatchImportModal(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clip.isNotBlank()) rawText = if (rawText.isBlank()) clip else "$rawText\n\n$clip"
+                            if (clip.isNotBlank()) {
+                                viewModel.updateBatchDraft { d ->
+                                    val next = if (d.rawText.isBlank()) clip else "${d.rawText}\n\n$clip"
+                                    d.copy(rawText = next)
+                                }
+                            }
                         },
                         enabled = !batch.running
                     ) {
@@ -1006,15 +1052,18 @@ fun BatchImportModal(
                         Spacer(Modifier.width(4.dp))
                         Text("Paste")
                     }
-                    OutlinedButton(onClick = { rawText = "" }, enabled = !batch.running && rawText.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = { viewModel.updateBatchDraft { it.copy(rawText = "") } },
+                        enabled = !batch.running && draft.rawText.isNotEmpty()
+                    ) {
                         Text("Clear")
                     }
                 }
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = titlePrefix,
-                        onValueChange = { titlePrefix = it },
+                        value = draft.titlePrefix,
+                        onValueChange = { v -> viewModel.updateBatchDraft { it.copy(titlePrefix = v) } },
                         modifier = Modifier.weight(1.7f),
                         label = { Text("Title Prefix (optional)") },
                         placeholder = { Text("Show S01E") },
@@ -1022,8 +1071,11 @@ fun BatchImportModal(
                         enabled = !batch.running
                     )
                     OutlinedTextField(
-                        value = startNumText,
-                        onValueChange = { startNumText = it.filter { ch -> ch.isDigit() } },
+                        value = draft.startNumText,
+                        onValueChange = { v ->
+                            val clean = v.filter { ch -> ch.isDigit() }
+                            viewModel.updateBatchDraft { it.copy(startNumText = clean) }
+                        },
                         modifier = Modifier.weight(0.8f),
                         label = { Text("Start #") },
                         singleLine = true,
@@ -1031,17 +1083,48 @@ fun BatchImportModal(
                     )
                 }
 
+                // Output container selector (MKV preserves all WebVTT/SRT/ASS subtitles losslessly)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Container:", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    FilterChip(
+                        selected = draft.muxFormat.equals("mkv", ignoreCase = true),
+                        onClick = { viewModel.updateBatchDraft { it.copy(muxFormat = "mkv") } },
+                        label = { Text("MKV (Best for Subs)", fontSize = 12.sp) },
+                        enabled = !batch.running
+                    )
+                    FilterChip(
+                        selected = draft.muxFormat.equals("mp4", ignoreCase = true),
+                        onClick = { viewModel.updateBatchDraft { it.copy(muxFormat = "mp4") } },
+                        label = { Text("MP4", fontSize = 12.sp) },
+                        enabled = !batch.running
+                    )
+                }
+
                 HorizontalDivider()
-                PresetRulesEditor(rules = localRules, onChange = { localRules = it })
+                PresetRulesEditor(
+                    rules = ui.presetRules,
+                    onChange = { viewModel.updatePresetRules(it) }
+                )
                 HorizontalDivider()
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = skipDuplicates, onCheckedChange = { skipDuplicates = it }, enabled = !batch.running)
+                    Switch(
+                        checked = draft.skipDuplicates,
+                        onCheckedChange = { v -> viewModel.updateBatchDraft { it.copy(skipDuplicates = v) } },
+                        enabled = !batch.running
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text("Skip already-downloaded duplicates", fontSize = 13.sp)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = autoStart, onCheckedChange = { autoStart = it }, enabled = !batch.running)
+                    Switch(
+                        checked = draft.autoStart,
+                        onCheckedChange = { v -> viewModel.updateBatchDraft { it.copy(autoStart = v) } },
+                        enabled = !batch.running
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text("Start downloading automatically", fontSize = 13.sp)
                 }
@@ -1073,12 +1156,13 @@ fun BatchImportModal(
                 Button(
                     onClick = {
                         viewModel.runBatchImport(
-                            rawInput = rawText,
-                            titlePrefix = titlePrefix.trim(),
-                            startNumber = startNumText.toIntOrNull() ?: 1,
-                            rules = localRules,
-                            skipDuplicates = skipDuplicates,
-                            autoStart = autoStart
+                            rawInput = draft.rawText,
+                            titlePrefix = draft.titlePrefix.trim(),
+                            startNumber = draft.startNumText.toIntOrNull() ?: 1,
+                            muxFormat = draft.muxFormat,
+                            rules = ui.presetRules,
+                            skipDuplicates = draft.skipDuplicates,
+                            autoStart = draft.autoStart
                         )
                     },
                     enabled = !batch.running && detectedCount > 0

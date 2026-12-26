@@ -59,10 +59,20 @@ data class BatchImportState(
     val total: Int = 0,
     val processed: Int = 0,
     val added: Int = 0,
+    val totalSubtitlesQueued: Int = 0,
     val skippedDuplicates: Int = 0,
     val failed: Int = 0,
     val statusLine: String = "",
     val summaryDone: Boolean = false
+)
+
+data class BatchDraftState(
+    val rawText: String = "",
+    val titlePrefix: String = "",
+    val startNumText: String = "1",
+    val muxFormat: String = "mkv",
+    val skipDuplicates: Boolean = true,
+    val autoStart: Boolean = true
 )
 
 data class ToolsUiState(
@@ -131,7 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 maxVideoHeight = prefs.getInt("preset_max_height", 0),
                 audioOnly = prefs.getBoolean("preset_audio_only", false),
                 preferredAudioLangs = prefs.getString("preset_audio_langs", "").orEmpty(),
-                preferredSubLangs = prefs.getString("preset_sub_langs", "").orEmpty()
+                preferredSubLangs = prefs.getString("preset_sub_langs", "all")?.ifBlank { "all" } ?: "all"
             ),
             historyCount = repo.history.count()
         )
@@ -149,6 +159,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _libraryLoading = MutableStateFlow(false)
     val libraryLoading: StateFlow<Boolean> = _libraryLoading.asStateFlow()
+
+    private val _batchDraft = MutableStateFlow(
+        BatchDraftState(
+            rawText = prefs.getString("batch_draft_text", "").orEmpty(),
+            titlePrefix = prefs.getString("batch_title_prefix", "").orEmpty(),
+            startNumText = prefs.getString("batch_start_num", "1")?.ifBlank { "1" } ?: "1",
+            muxFormat = prefs.getString("batch_mux_format", "mkv")?.ifBlank { "mkv" } ?: "mkv",
+            skipDuplicates = prefs.getBoolean("batch_skip_duplicates", true),
+            autoStart = prefs.getBoolean("batch_auto_start", true)
+        )
+    )
+    val batchDraft: StateFlow<BatchDraftState> = _batchDraft.asStateFlow()
 
     private val _batchState = MutableStateFlow(BatchImportState())
     val batchState: StateFlow<BatchImportState> = _batchState.asStateFlow()
@@ -501,6 +523,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ── #7 Batch / Multi-Episode Import ──────────────────────────────────────────
 
+    fun updateBatchDraft(transform: (BatchDraftState) -> BatchDraftState) {
+        val next = transform(_batchDraft.value)
+        _batchDraft.value = next
+        prefs.edit()
+            .putString("batch_draft_text", next.rawText)
+            .putString("batch_title_prefix", next.titlePrefix)
+            .putString("batch_start_num", next.startNumText)
+            .putString("batch_mux_format", next.muxFormat)
+            .putBoolean("batch_skip_duplicates", next.skipDuplicates)
+            .putBoolean("batch_auto_start", next.autoStart)
+            .apply()
+    }
+
     fun resetBatchState() {
         batchJob?.cancel()
         _batchState.value = BatchImportState()
@@ -510,6 +545,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rawInput: String,
         titlePrefix: String,
         startNumber: Int,
+        muxFormat: String,
         rules: TrackPresetRules,
         skipDuplicates: Boolean,
         autoStart: Boolean
@@ -520,12 +556,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         updatePresetRules(rules)
+        updateBatchDraft {
+            it.copy(
+                rawText = rawInput,
+                titlePrefix = titlePrefix,
+                startNumText = startNumber.coerceAtLeast(1).toString(),
+                muxFormat = muxFormat,
+                skipDuplicates = skipDuplicates,
+                autoStart = autoStart
+            )
+        }
         batchJob?.cancel()
         batchJob = viewModelScope.launch {
             var added = 0
+            var totalSubsQueued = 0
             var skipped = 0
             var failed = 0
             val defaultState = _ui.value
+            val chosenMuxFmt = if (muxFormat.equals("mp4", ignoreCase = true)) "mp4" else "mkv"
 
             _batchState.value = BatchImportState(
                 running = true,
@@ -543,7 +591,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "Episode_${String.format("%02d", epNum)}"
                 }
                 val saveName = parsed.saveName.ifBlank { fallbackName }
-                val muxFmt = parsed.muxFormat.ifBlank { defaultState.muxFormat }
+                val muxFmt = parsed.muxFormat.ifBlank { chosenMuxFmt }
 
                 _batchState.value = _batchState.value.copy(
                     processed = idx,
@@ -586,23 +634,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         compressConfigJson = defaultState.autoCompressConfig.toJson()
                     )
                     added++
+                    totalSubsQueued += selSubs.size
+                    _batchState.value = _batchState.value.copy(
+                        processed = idx + 1,
+                        added = added,
+                        totalSubtitlesQueued = totalSubsQueued,
+                        skippedDuplicates = skipped,
+                        failed = failed,
+                        statusLine = "[${idx + 1}/${entries.size}] Queued $saveName (${selAuds.size} audio, ${selSubs.size} sub(s)) -> ${muxFmt.uppercase()}"
+                    )
                 } catch (_: Exception) {
                     failed++
+                    _batchState.value = _batchState.value.copy(
+                        processed = idx + 1,
+                        added = added,
+                        totalSubtitlesQueued = totalSubsQueued,
+                        skippedDuplicates = skipped,
+                        failed = failed
+                    )
                 }
+            }
 
-                _batchState.value = _batchState.value.copy(
-                    processed = idx + 1,
-                    added = added,
-                    skippedDuplicates = skipped,
-                    failed = failed
-                )
+            if (added > 0 && failed == 0) {
+                // Advance start number & clear pasted draft now that everything queued cleanly
+                updateBatchDraft {
+                    it.copy(
+                        rawText = "",
+                        startNumText = (startNumber + entries.size).toString()
+                    )
+                }
             }
 
             _ui.value = _ui.value.copy(historyCount = repo.history.count())
             _batchState.value = _batchState.value.copy(
                 running = false,
                 summaryDone = true,
-                statusLine = "Done! Queued $added • Skipped $skipped duplicate(s) • Failed $failed"
+                statusLine = "Done! Queued $added ($totalSubsQueued sub track(s)) • Skipped $skipped duplicate(s) • Failed $failed"
             )
         }
     }

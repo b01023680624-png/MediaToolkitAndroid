@@ -5,9 +5,19 @@ import java.util.Locale
 data class TrackPresetRules(
     val maxVideoHeight: Int = 0, // 0 = Best available, 2160, 1080, 720, 480
     val audioOnly: Boolean = false,
-    val preferredAudioLangs: String = "", // comma-separated e.g. "en,ar" (blank = best/first)
-    val preferredSubLangs: String = ""    // comma-separated e.g. "ar,en" or "all" (blank = none)
+    val preferredAudioLangs: String = "",   // comma-separated e.g. "en,ar" (blank = best/first)
+    val preferredSubLangs: String = "all"   // "all" (default), "none", or comma-separated e.g. "ar,en"
 ) {
+    fun isSubsDisabled(): Boolean {
+        val clean = preferredSubLangs.trim().lowercase(Locale.US)
+        return clean == "none" || clean == "off" || clean == "no"
+    }
+
+    fun isAllSubs(): Boolean {
+        val clean = preferredSubLangs.trim().lowercase(Locale.US)
+        return clean.isBlank() || clean == "all"
+    }
+
     fun summary(): String {
         val vPart = when {
             audioOnly -> "Audio Only"
@@ -15,7 +25,11 @@ data class TrackPresetRules(
             else -> "Best Video"
         }
         val aPart = if (preferredAudioLangs.isBlank()) "Default Audio" else "Audio: $preferredAudioLangs"
-        val sPart = if (preferredSubLangs.isBlank()) "No Subs" else "Subs: $preferredSubLangs"
+        val sPart = when {
+            isSubsDisabled() -> "No Subs"
+            isAllSubs() -> "All Subs"
+            else -> "Subs: ${preferredSubLangs.trim()}"
+        }
         return "$vPart • $aPart • $sPart"
     }
 
@@ -51,11 +65,11 @@ data class TrackPresetRules(
             }
         }
 
-        // 3. Subtitle selection
+        // 3. Subtitle selection (includes ALL subtitles by default unless explicitly set to "none")
         val subTokens = parseLangTokens(preferredSubLangs)
         val subSet: Set<Int> = when {
-            probe.subtitles.isEmpty() || subTokens.isEmpty() -> emptySet()
-            subTokens.contains("all") -> probe.subtitles.indices.toSet()
+            probe.subtitles.isEmpty() || isSubsDisabled() -> emptySet()
+            isAllSubs() || subTokens.contains("all") -> probe.subtitles.indices.toSet()
             else -> probe.subtitles.indices.filter { i ->
                 matchesAnyToken(probe.subtitles[i], subTokens)
             }.toSet()

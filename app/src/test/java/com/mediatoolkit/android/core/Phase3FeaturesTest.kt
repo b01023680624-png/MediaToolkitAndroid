@@ -48,6 +48,20 @@ class Phase3FeaturesTest {
         assertEquals(-1, vid2)
         assertEquals(setOf(0), auds2) // fallback to first audio when no match
         assertEquals(setOf(0, 1), subs2)
+
+        // Default TrackPresetRules includes ALL subtitles automatically
+        val defaultRules = TrackPresetRules()
+        val (vid3, auds3, subs3) = defaultRules.applyTo(probe)
+        assertEquals(0, vid3)
+        assertEquals(setOf(0), auds3)
+        assertEquals(setOf(0, 1), subs3)
+        assertTrue(defaultRules.summary().contains("All Subs"))
+
+        // Explicit "none" disables subtitles cleanly
+        val noSubRules = TrackPresetRules(preferredSubLangs = "none")
+        val (_, _, subs4) = noSubRules.applyTo(probe)
+        assertTrue(subs4.isEmpty())
+        assertTrue(noSubRules.summary().contains("No Subs"))
     }
 
     @Test
