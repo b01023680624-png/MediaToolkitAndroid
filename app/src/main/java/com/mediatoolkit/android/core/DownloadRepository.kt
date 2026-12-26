@@ -91,6 +91,22 @@ class DownloadRepository private constructor(private val appContext: Context) {
         }
 
     @Volatile
+    var multiTcpHttp1: Boolean = prefs.getBoolean("multi_tcp_http1", true)
+        set(value) {
+            field = value
+            fetcher.forceMultiTcpHttp1 = value
+            prefs.edit().putBoolean("multi_tcp_http1", value).apply()
+        }
+
+    @Volatile
+    var dnsMode: DnsMode = DnsMode.fromId(prefs.getString("dns_mode", DnsMode.SYSTEM_IPV4_FIRST.id))
+        set(value) {
+            field = value
+            fetcher.smartDns.mode = value
+            prefs.edit().putString("dns_mode", value.id).apply()
+        }
+
+    @Volatile
     var defaultCompressPresetId: String =
         prefs.getString("default_compress_preset", CompressPresetId.HW_HEVC_HQ.name)
             ?: CompressPresetId.HW_HEVC_HQ.name
@@ -173,6 +189,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
     }
 
     init {
+        fetcher.forceMultiTcpHttp1 = multiTcpHttp1
+        fetcher.smartDns.mode = dnsMode
         loadPersistedJobs()
         for (j in _jobs.value) {
             history.recordJob(j)
@@ -466,7 +484,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
             autoCompress = autoCompress,
             compressPresetId = compressPresetId,
             compressConfigJson = compressConfigJson,
-            threadCount = threadCount.coerceIn(1, 16),
+            threadCount = threadCount.coerceIn(1, 24),
             retryCount = retryCount.coerceIn(0, 15),
             tracks = tracks,
             status = if (autoStart) JobStatus.QUEUED else JobStatus.PAUSED,

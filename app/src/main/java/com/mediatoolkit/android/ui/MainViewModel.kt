@@ -12,6 +12,7 @@ import com.mediatoolkit.android.core.AppUpdater
 import com.mediatoolkit.android.core.BatchCommandSplitter
 import com.mediatoolkit.android.core.CommandParser
 import com.mediatoolkit.android.core.CompressPresetId
+import com.mediatoolkit.android.core.DnsMode
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.DownloadRepository
 import com.mediatoolkit.android.core.DuplicateMatch
@@ -114,6 +115,8 @@ data class DownloaderUiState(
     val historyCount: Int = 0,
     val autoReconnect: Boolean = true,
     val wifiOnlyMode: Boolean = false,
+    val multiTcpHttp1: Boolean = true,
+    val dnsMode: DnsMode = DnsMode.SYSTEM_IPV4_FIRST,
     val maxConcurrentJobs: Int = 1,
     val presetRules: TrackPresetRules = TrackPresetRules(),
     val darkTheme: Boolean = true,
@@ -131,11 +134,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             muxFormat = prefs.getString("mux_format", "mp4") ?: "mp4",
             autoCompress = repo.autoCompressDefault,
             autoCompressConfig = repo.getDefaultCompressConfig(),
-            threadCount = prefs.getInt("thread_count", 8).coerceIn(1, 16),
+            threadCount = prefs.getInt("thread_count", 12).coerceIn(1, 24),
             retryCount = prefs.getInt("retry_count", 3).coerceIn(0, 15),
             darkTheme = prefs.getBoolean("dark_theme", true),
             autoReconnect = repo.autoReconnectEnabled,
             wifiOnlyMode = repo.wifiOnlyMode,
+            multiTcpHttp1 = repo.multiTcpHttp1,
+            dnsMode = repo.dnsMode,
             maxConcurrentJobs = repo.maxConcurrentJobs,
             presetRules = TrackPresetRules(
                 maxVideoHeight = prefs.getInt("preset_max_height", 0),
@@ -279,7 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateHeadersText(v: String) { _ui.value = _ui.value.copy(headersText = v) }
 
     fun updateThreadCount(v: Int) {
-        val c = v.coerceIn(1, 16)
+        val c = v.coerceIn(1, 24)
         _ui.value = _ui.value.copy(threadCount = c)
         prefs.edit().putInt("thread_count", c).apply()
     }
@@ -303,6 +308,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleWifiOnly(enabled: Boolean) {
         repo.wifiOnlyMode = enabled
         _ui.value = _ui.value.copy(wifiOnlyMode = enabled)
+    }
+
+    fun toggleMultiTcpHttp1(enabled: Boolean) {
+        repo.multiTcpHttp1 = enabled
+        _ui.value = _ui.value.copy(multiTcpHttp1 = enabled)
+    }
+
+    fun updateDnsMode(mode: DnsMode) {
+        repo.dnsMode = mode
+        _ui.value = _ui.value.copy(dnsMode = mode)
     }
 
     fun updateMaxConcurrentJobs(count: Int) {

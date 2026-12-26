@@ -284,7 +284,7 @@ class DownloadEngine(
                     if (targets.isEmpty()) return emptyList()
                     val cursor = AtomicInteger(0)
                     val failedList = Collections.synchronizedList(mutableListOf<SegmentItem>())
-                    val workerCount = job.threadCount.coerceIn(1, 16).coerceAtMost(targets.size)
+                    val workerCount = job.threadCount.coerceIn(1, 24).coerceAtMost(targets.size)
 
                     fun emitLiveProgress() {
                         if (isStopped()) return
@@ -701,6 +701,24 @@ class DownloadEngine(
         return cipher.doFinal(data)
     }
 
+    private fun buildSegmentRequest(url: String, headers: Map<String, String>): Request {
+        val reqBuilder = Request.Builder().url(url)
+        if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            reqBuilder.header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
+        }
+        if (headers.keys.none { it.equals("Accept-Encoding", ignoreCase = true) }) {
+            reqBuilder.header("Accept-Encoding", "identity")
+        }
+        if (headers.keys.none { it.equals("Connection", ignoreCase = true) }) {
+            reqBuilder.header("Connection", "keep-alive")
+        }
+        for ((k, v) in headers) reqBuilder.header(k, v)
+        return reqBuilder.build()
+    }
+
     private suspend fun downloadBytesWithRetry(
         jobId: String,
         url: String,
@@ -713,9 +731,8 @@ class DownloadEngine(
         val maxRetries = retries.coerceIn(0, 10)
         for (attempt in 0..maxRetries) {
             if (isStopped()) throw CancellationException("Paused")
-            val reqBuilder = Request.Builder().url(url)
-            for ((k, v) in headers) reqBuilder.header(k, v)
-            val call = fetcher.segmentClient.newCall(reqBuilder.build())
+            val req = buildSegmentRequest(url, headers)
+            val call = fetcher.activeSegmentClient().newCall(req)
             registerCall(jobId, call)
             try {
                 call.execute().use { resp ->
@@ -727,8 +744,8 @@ class DownloadEngine(
                         throw RuntimeException("HTTP $code")
                     }
                     val body = resp.body ?: throw RuntimeException("Empty body")
-                    val baos = ByteArrayOutputStream(32768)
-                    val buf = ByteArray(16384)
+                    val baos = ByteArrayOutputStream(65536)
+                    val buf = ByteArray(65536)
                     body.byteStream().use { inp ->
                         while (true) {
                             if (isStopped()) {
@@ -767,7 +784,7 @@ class DownloadEngine(
     }
 
     /**
-     * Streams a segment directly to disk in 16 KB chunks (low RAM, instant mid-segment cancel,
+     * Streams a segment directly to disk in 64 KB chunks (low RAM, instant mid-segment cancel,
      * and real-time chunk-level speed metering) before atomically renaming `.part` -> final file.
      */
     private suspend fun downloadFileWithRetry(
@@ -784,9 +801,8 @@ class DownloadEngine(
         val part = File(dest.parentFile, "${dest.name}.part")
         for (attempt in 0..maxRetries) {
             if (isStopped()) throw CancellationException("Paused")
-            val reqBuilder = Request.Builder().url(url)
-            for ((k, v) in headers) reqBuilder.header(k, v)
-            val call = fetcher.segmentClient.newCall(reqBuilder.build())
+            val req = buildSegmentRequest(url, headers)
+            val call = fetcher.activeSegmentClient().newCall(req)
             registerCall(jobId, call)
             try {
                 call.execute().use { resp ->
@@ -799,8 +815,8 @@ class DownloadEngine(
                     }
                     val body = resp.body ?: throw RuntimeException("Empty body")
                     var written = 0L
-                    val buf = ByteArray(16384)
-                    BufferedOutputStream(FileOutputStream(part), 32768).use { out ->
+                    val buf = ByteArray(65536)
+                    BufferedOutputStream(FileOutputStream(part), 131072).use { out ->
                         body.byteStream().use { inp ->
                             while (true) {
                                 if (isStopped()) {

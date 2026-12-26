@@ -106,6 +106,7 @@ import androidx.compose.ui.unit.sp
 import com.mediatoolkit.android.BuildConfig
 import com.mediatoolkit.android.core.AppUpdater
 import com.mediatoolkit.android.core.CompressPresetId
+import com.mediatoolkit.android.core.DnsMode
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.JobStatus
@@ -1753,8 +1754,8 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
             Slider(
                 value = ui.threadCount.toFloat(),
                 onValueChange = { viewModel.updateThreadCount(it.toInt()) },
-                valueRange = 1f..16f,
-                steps = 14
+                valueRange = 1f..24f,
+                steps = 22
             )
             Text("Segment Retry Count: ${ui.retryCount}", fontSize = 13.sp)
             Slider(
@@ -1763,6 +1764,37 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                 valueRange = 0f..10f,
                 steps = 9
             )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Multi-TCP Speed Boost (HTTP/1.1)", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Opens a separate TCP connection per thread (matches PC N_m3u8DL-RE & stops mobile/VPN speed drops).",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = ui.multiTcpHttp1, onCheckedChange = { viewModel.toggleMultiTcpHttp1(it) })
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("DNS Resolver (IPv4-First + 5m Cache)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DnsMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = ui.dnsMode == mode,
+                        onClick = { viewModel.updateDnsMode(mode) },
+                        label = { Text(mode.label, fontSize = 11.sp) }
+                    )
+                }
+            }
         }
 
         // #7 Default Auto-Select Track Preset Card

@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.w3c.dom.Element
 import org.w3c.dom.Node
@@ -474,16 +475,24 @@ object ManifestParser {
 }
 
 class ManifestFetcher {
+    val smartDns = SmartDns(DnsMode.SYSTEM_IPV4_FIRST)
+
+    @Volatile
+    var forceMultiTcpHttp1: Boolean = true
+
     private val sharedDispatcher = Dispatcher().apply {
-        maxRequests = 64
-        maxRequestsPerHost = 24
+        maxRequests = 96
+        maxRequestsPerHost = 32
     }
 
-    private val sharedPool = ConnectionPool(24, 2, TimeUnit.MINUTES)
+    private val sharedPool = ConnectionPool(32, 3, TimeUnit.MINUTES)
+    private val tunedSockets = TunedSocketFactory(receiveBufferBytes = 256 * 1024)
 
     val client: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(sharedDispatcher)
         .connectionPool(sharedPool)
+        .dns(smartDns)
+        .socketFactory(tunedSockets)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -491,19 +500,35 @@ class ManifestFetcher {
         .readTimeout(35, TimeUnit.SECONDS)
         .build()
 
-    // Dedicated segment client sharing the same connection pool & dispatcher, with tighter stall timeouts
-    // so VPN/TCP resets fail fast and retry immediately instead of hanging a worker thread.
-    val segmentClient: OkHttpClient = client.newBuilder()
+    // Multi-TCP HTTP/1.1 segment client (matches PC N_m3u8DL-RE):
+    // Opens one independent TCP socket per worker thread instead of cramming all threads into
+    // a single HTTP/2 connection (eliminates mobile/VPN Head-of-Line blocking & speed drops!).
+    val segmentClientHttp1: OkHttpClient = client.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(55, TimeUnit.SECONDS)
         .build()
 
+    // Standard HTTP/2 + HTTP/1.1 segment client (optional toggle in Settings)
+    val segmentClient: OkHttpClient = client.newBuilder()
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(55, TimeUnit.SECONDS)
+        .build()
+
+    fun activeSegmentClient(): OkHttpClient =
+        if (forceMultiTcpHttp1) segmentClientHttp1 else segmentClient
+
     suspend fun fetchText(url: String, headers: Map<String, String>): Pair<String, String> =
         withContext(Dispatchers.IO) {
             val reqBuilder = Request.Builder().url(url)
             if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                reqBuilder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
+                reqBuilder.header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
             }
             for ((k, v) in headers) {
                 reqBuilder.header(k, v)
