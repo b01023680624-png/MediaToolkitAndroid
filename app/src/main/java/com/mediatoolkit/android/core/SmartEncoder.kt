@@ -24,15 +24,15 @@ enum class CompressPresetId(
         category = CompressPresetCategory.FAST_HARDWARE,
         label = "HW HEVC HQ",
         speedBadge = "~8× Fast (HW)",
-        savingsBadge = "~50–56% smaller",
-        subtitle = "Best everyday choice: ~2.35 Mbps VBR, 10-bit/B-frames, BT.709 color lock, keeps all audio & subs."
+        savingsBadge = "~48–55% smaller",
+        subtitle = "Best everyday choice: ~2.5 Mbps VBR, B-frames + HEVC bitstream BT.709 color lock, keeps all audio & subs."
     ),
     HW_HEVC_FAST(
         category = CompressPresetCategory.FAST_HARDWARE,
         label = "HW HEVC Compact",
         speedBadge = "~8× Fast (HW)",
         savingsBadge = "~62–68% smaller",
-        subtitle = "Smaller fast hardware encode (~1.6 Mbps VBR, BT.709 color lock, keeps all audio & subs)."
+        subtitle = "Smaller fast hardware encode (~1.6 Mbps VBR, bitstream BT.709 lock, keeps all audio & subs)."
     ),
     HW_AV1_FAST(
         category = CompressPresetCategory.FAST_HARDWARE,
@@ -43,23 +43,23 @@ enum class CompressPresetId(
     ),
     HEVC_10BIT_CINEMA(
         category = CompressPresetCategory.MAX_QUALITY,
-        label = "x265 10-Bit Cinema",
-        speedBadge = "Slow (CPU)",
-        savingsBadge = "~58–65% smaller",
-        subtitle = "Maximum sharpness: CRF 22, 10-bit Main10, no-SAO, deblock -1,-1, AQ3, BT.709 lock."
+        label = "x265 Cinema Sharp",
+        speedBadge = "~1× Speed (CPU)",
+        savingsBadge = "~50–62% smaller",
+        subtitle = "Maximum sharpness: CRF 22, no-SAO, deblock -1,-1, AQ3, psy-rd 2.0, BT.709 VUI lock."
     ),
     HEVC_1080_BALANCED(
         category = CompressPresetCategory.MAX_QUALITY,
         label = "x265 1080p Balanced",
-        speedBadge = "Slow (CPU)",
-        savingsBadge = "~65–72% smaller",
-        subtitle = "High-efficiency 1080p software x265 (CRF 25, 10-bit, BT.709 lock, keeps all audio & subs)."
+        speedBadge = "~1.2× Speed (CPU)",
+        savingsBadge = "~62–72% smaller",
+        subtitle = "High-efficiency 1080p software x265 (CRF 25, BT.709 lock, keeps all audio & subs)."
     ),
     HEVC_720_COMPACT(
         category = CompressPresetCategory.COMPACT_COMPAT,
         label = "720p Compact",
         speedBadge = "Medium (CPU)",
-        savingsBadge = "~78–84% smaller",
+        savingsBadge = "~75–84% smaller",
         subtitle = "Downscales to 720p HEVC for maximum phone storage savings (BT.709 lock, keeps all audio & subs)."
     ),
     H264_COMPAT(
@@ -101,13 +101,32 @@ data class SmartCompressConfig(
     val container: String = "mkv",      // "mkv" (keeps all webvtt/srt/ass subs) | "mp4"
     val audioChoice: AudioEncodeChoice = AudioEncodeChoice.COPY,
     val keepAllStreams: Boolean = true,
-    val prefer10Bit: Boolean = true,    // Tries 10-bit Main10 (falls back cleanly to 8-bit if unsupported)
+    val prefer10Bit: Boolean = false,   // Optional 10-bit Main10 (auto-falls back to 8-bit if FFmpeg build is 8-bit)
     val cinemaSharpTuning: Boolean = true, // Disables SAO blur & softens deblocking on x265; enables B-frames on HW
     val deleteOriginalAfterVerified: Boolean = false
 ) {
     fun effectiveContainer(): String {
         val base = if (container.equals("mp4", true)) "mp4" else "mkv"
         return if (audioChoice == AudioEncodeChoice.OPUS_96) "mkv" else base
+    }
+
+    fun shortTag(): String = when (presetId) {
+        CompressPresetId.HW_HEVC_HQ -> "HW_HEVC_HQ"
+        CompressPresetId.HW_HEVC_FAST -> "HW_HEVC_Compact"
+        CompressPresetId.HW_AV1_FAST -> "HW_AV1"
+        CompressPresetId.HEVC_10BIT_CINEMA -> "x265_Cinema"
+        CompressPresetId.HEVC_1080_BALANCED -> "x265_Balanced"
+        CompressPresetId.HEVC_720_COMPACT -> "720p_Compact"
+        CompressPresetId.H264_COMPAT -> "H264"
+        CompressPresetId.CUSTOM -> {
+            val c = when (codec) {
+                VideoCodecChoice.HW_HEVC -> "HW_HEVC"
+                VideoCodecChoice.HW_AV1 -> "HW_AV1"
+                VideoCodecChoice.HEVC_X265 -> "x265"
+                VideoCodecChoice.H264_X264 -> "H264"
+            }
+            if (targetSizeMb > 0) "${c}_${targetSizeMb}MB" else "${c}_CRF${crf}"
+        }
     }
 
     fun summary(): String {
@@ -117,7 +136,7 @@ data class SmartCompressConfig(
         val mode = if (targetSizeMb > 0) "Target ${targetSizeMb} MB" else "CRF $crf"
         val res = if (maxHeight > 0) "${maxHeight}p" else "Original"
         val codecShort = when (codec) {
-            VideoCodecChoice.HEVC_X265 -> if (prefer10Bit) "x265 10-bit" else "x265"
+            VideoCodecChoice.HEVC_X265 -> "x265"
             VideoCodecChoice.HW_HEVC -> "HW HEVC"
             VideoCodecChoice.HW_AV1 -> "HW AV1"
             VideoCodecChoice.H264_X264 -> "H.264"
@@ -166,7 +185,7 @@ data class SmartCompressConfig(
                     audioChoice = runCatching { AudioEncodeChoice.valueOf(o.optString("audioChoice", AudioEncodeChoice.COPY.name)) }
                         .getOrDefault(AudioEncodeChoice.COPY),
                     keepAllStreams = o.optBoolean("keepAllStreams", true),
-                    prefer10Bit = o.optBoolean("prefer10Bit", true),
+                    prefer10Bit = o.optBoolean("prefer10Bit", false),
                     cinemaSharpTuning = o.optBoolean("cinemaSharpTuning", true)
                 )
             } catch (_: Exception) {
@@ -186,7 +205,7 @@ data class SmartCompressConfig(
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
-                    prefer10Bit = true,
+                    prefer10Bit = false,
                     cinemaSharpTuning = true,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
@@ -214,7 +233,7 @@ data class SmartCompressConfig(
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
-                    prefer10Bit = true,
+                    prefer10Bit = false,
                     cinemaSharpTuning = true,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
@@ -242,7 +261,7 @@ data class SmartCompressConfig(
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
-                    prefer10Bit = true,
+                    prefer10Bit = false,
                     cinemaSharpTuning = false,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
@@ -335,7 +354,16 @@ data class PreviewSampleResult(
     val sampleSizeBytes: Long = 0L,
     val estimatedFullBytes: Long = 0L,
     val originalBytes: Long = 0L,
-    val estimatedSavingsPct: Int = 0
+    val estimatedSavingsPct: Int = 0,
+    val startSec: Double = 0.0,
+    val durationSec: Double = 10.0,
+    val presetTag: String = "",
+    val sourceName: String = "",
+    val ext: String = "mkv",
+    val savedPath: String = "",
+    val savedUri: String = "",
+    val savedOriginalPath: String = "",
+    val savedOriginalUri: String = ""
 )
 
 object SmartEncoder {
@@ -502,7 +530,7 @@ object SmartEncoder {
 
     /**
      * Estimates a quality-tuned hardware HEVC or AV1 bitrate based on source resolution & CRF.
-     * - HW_HEVC_HQ (CRF 22) -> ~2350 kbps for 1080p (~2.1–2.3 GB on 2h19m movie, razor sharp!)
+     * - HW_HEVC_HQ (CRF 22) -> ~2500 kbps for 1080p (~2.2–2.4 GB on 2h19m movie, razor sharp!)
      * - HW_HEVC_FAST (CRF 26) -> ~1600 kbps for 1080p (~1.6 GB, compact)
      */
     fun computeHwBitrateKbps(
@@ -525,9 +553,9 @@ object SmartEncoder {
             else -> 1080
         }
         val base1080 = when {
-            config.crf <= 20 -> 2800
-            config.crf <= 22 -> 2350
-            config.crf <= 24 -> 1950
+            config.crf <= 20 -> 2950
+            config.crf <= 22 -> 2500
+            config.crf <= 24 -> 2000
             config.crf <= 26 -> 1600
             config.crf <= 28 -> 1200
             else -> 950
@@ -548,12 +576,41 @@ object SmartEncoder {
     }
 
     /**
-     * Builds the complete FFmpeg CLI argument list with Fix A (explicit BT.709/source color lock),
-     * Fix B (Hardware HEVC HQ w/ optional 10-bit & B-frames), and Fix C (x265 10-Bit Cinema Sharp).
-     *
-     * @param hardwareEncoderName null for software CPU encoding, or "hevc_mediacodec" / "av1_mediacodec".
-     * @param use10Bit attempt 10-bit Main10 (`p010le` for MediaCodec, `yuv420p10le` for libx265).
-     * @param enableHwBFrames enable `-bf 2` on hardware MediaCodec (can be disabled on fallback if rejected).
+     * Builds an FFmpeg `hevc_metadata` bitstream filter expression that stamps exact
+     * ISO/IEC 23008-2 VUI colour/range flags directly into hardware-encoded HEVC SPS headers
+     * so Android players render identical brightness & gamma to the H.264 source.
+     */
+    fun buildHevcMetadataBsf(probe: MediaProbeSummary): String {
+        val prim = when (probe.colorPrimaries.lowercase(Locale.US)) {
+            "bt709" -> 1
+            "bt2020" -> 9
+            "smpte170m" -> 6
+            "bt470bg" -> 5
+            else -> 1
+        }
+        val trc = when (probe.colorTrc.lowercase(Locale.US)) {
+            "bt709" -> 1
+            "smpte2084" -> 16
+            "arib-std-b67" -> 18
+            "smpte170m" -> 6
+            "gamma28" -> 5
+            else -> 1
+        }
+        val mat = when (probe.colorSpace.lowercase(Locale.US)) {
+            "bt709" -> 1
+            "bt2020nc" -> 9
+            "smpte170m" -> 6
+            "bt470bg" -> 5
+            else -> 1
+        }
+        val fullRange = if (probe.colorRange.equals("pc", ignoreCase = true)) 1 else 0
+        return "hevc_metadata=colour_primaries=$prim:transfer_characteristics=$trc:matrix_coefficients=$mat:video_full_range_flag=$fullRange"
+    }
+
+    /**
+     * Builds the complete FFmpeg CLI argument list with explicit BT.709/source color lock,
+     * HEVC bitstream VUI stamping (`hevc_metadata`), hardware B-frames (`-strict experimental -bf 2`),
+     * and x265 Cinema Sharp flags.
      */
     fun buildFfmpegArgs(
         inputFile: File,
@@ -563,6 +620,7 @@ object SmartEncoder {
         hardwareEncoderName: String? = null,
         use10Bit: Boolean = false,
         enableHwBFrames: Boolean = false,
+        applyHevcMetadataBsf: Boolean = true,
         sampleStartSec: Double? = null,
         sampleDurationSec: Double? = null
     ): List<String> {
@@ -590,7 +648,7 @@ object SmartEncoder {
             computeTargetVideoBitrateKbps(config.targetSizeMb, probe.durationSec, config.audioChoice, probe.audioStreams)
         } else 0
 
-        // Fix A: Explicit color space & range preservation (stops dimming / BT.601 fallback!)
+        // Explicit color space & range preservation (container + bitstream VUI)
         val cRange = probe.colorRange.ifBlank { "tv" }
         val cPrim = probe.colorPrimaries.ifBlank { "bt709" }
         val cTrc = probe.colorTrc.ifBlank { "bt709" }
@@ -599,6 +657,7 @@ object SmartEncoder {
 
         if (!hardwareEncoderName.isNullOrBlank()) {
             val isAv1 = hardwareEncoderName.contains("av1", ignoreCase = true)
+            val isHevc = hardwareEncoderName.contains("hevc", ignoreCase = true)
             val hwKbps = computeHwBitrateKbps(config, probe, isAv1 = isAv1)
             args += listOf(
                 "-c:v", hardwareEncoderName,
@@ -607,15 +666,11 @@ object SmartEncoder {
                 "-g", "120",
                 "-b:v", "${hwKbps}k",
                 "-maxrate", "${(hwKbps * 1.5).roundToInt()}k",
-                "-bufsize", "${hwKbps * 2}k"
+                "-bufsize", "${hwKbps * 2}k",
+                "-pix_fmt", "yuv420p"
             )
-            if (use10Bit && !isAv1) {
-                args += listOf("-pix_fmt", "p010le", "-profile:v", "main10")
-            } else {
-                args += listOf("-pix_fmt", "yuv420p")
-            }
             if (enableHwBFrames) {
-                args += listOf("-bf", "2")
+                args += listOf("-strict", "experimental", "-bf", "2")
             }
             args += listOf(
                 "-color_range", cRange,
@@ -623,6 +678,9 @@ object SmartEncoder {
                 "-color_trc", cTrc,
                 "-colorspace", cSpace
             )
+            if (isHevc && applyHevcMetadataBsf) {
+                args += listOf("-bsf:v", buildHevcMetadataBsf(probe))
+            }
             if (fmt == "mp4" && !isAv1) {
                 args += listOf("-tag:v", "hvc1")
             }
@@ -659,7 +717,7 @@ object SmartEncoder {
                         args += listOf("-pix_fmt", "yuv420p")
                     }
 
-                    // Fix A + Fix C: Explicit VUI colorimetry + Cinema Sharp flags (no-sao, gentler deblocking, AQ3)
+                    // Explicit VUI colorimetry + Cinema Sharp flags (no-sao, gentler deblocking, AQ3)
                     val x265Params = mutableListOf(
                         "colorprim=$cPrim",
                         "transfer=$cTrc",
@@ -705,6 +763,75 @@ object SmartEncoder {
 
         args += outputFile.absolutePath
         return args
+    }
+
+    /**
+     * Parses a user-entered timestamp like "90", "12:30", or "1:05:20" into seconds.
+     * Returns null if blank or invalid.
+     */
+    fun parseTimestampToSeconds(raw: String): Double? {
+        val clean = raw.trim()
+        if (clean.isEmpty() || clean.equals("auto", ignoreCase = true)) return null
+        val parts = clean.split(":")
+        return when (parts.size) {
+            1 -> parts[0].toDoubleOrNull()?.takeIf { it >= 0.0 }
+            2 -> {
+                val m = parts[0].toDoubleOrNull() ?: return null
+                val s = parts[1].toDoubleOrNull() ?: return null
+                if (m < 0 || s < 0) null else m * 60.0 + s
+            }
+            3 -> {
+                val h = parts[0].toDoubleOrNull() ?: return null
+                val m = parts[1].toDoubleOrNull() ?: return null
+                val s = parts[2].toDoubleOrNull() ?: return null
+                if (h < 0 || m < 0 || s < 0) null else h * 3600.0 + m * 60.0 + s
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Resolves a user's sample start input (blank = Auto 35%, "50%" = percentage, or "MM:SS"/"HH:MM:SS")
+     * safely within [0, durationSec - sampleDurationSec].
+     */
+    fun resolveSampleStartSec(rawInput: String, durationSec: Double, sampleDurationSec: Double = 10.0): Double {
+        val clean = rawInput.trim()
+        val rawSec = when {
+            clean.isEmpty() || clean.equals("auto", ignoreCase = true) -> {
+                if (durationSec > 35.0) durationSec * 0.35 else 0.0
+            }
+            clean.endsWith("%") -> {
+                val pct = clean.removeSuffix("%").trim().toDoubleOrNull()?.coerceIn(0.0, 95.0)
+                if (pct != null && durationSec > 0.0) durationSec * (pct / 100.0) else 0.0
+            }
+            else -> parseTimestampToSeconds(clean) ?: if (durationSec > 35.0) durationSec * 0.35 else 0.0
+        }
+        val maxStart = if (durationSec > sampleDurationSec) (durationSec - sampleDurationSec) else 0.0
+        return rawSec.coerceIn(0.0, maxStart.coerceAtLeast(0.0))
+    }
+
+    /**
+     * Builds a clean, sortable filename for side-by-side comparison clips saved to Downloads/MediaToolkit
+     * (all prefixed with COMPARE_ so they group together and are effortless to delete later).
+     */
+    fun buildCompareSampleFilename(
+        sourceDisplayName: String,
+        tag: String,
+        startSec: Double,
+        ext: String
+    ): String {
+        val base = CommandParser.sanitizeFilename(sourceDisplayName.substringBeforeLast('.'))
+            .ifBlank { "video" }
+            .take(28)
+        val cleanTag = CommandParser.sanitizeFilename(tag).ifBlank { "sample" }
+        val total = startSec.roundToLong().coerceAtLeast(0L)
+        val h = total / 3600L
+        val m = (total % 3600L) / 60L
+        val s = total % 60L
+        val stamp = if (h > 0) String.format(Locale.US, "%dh%02dm%02ds", h, m, s)
+        else String.format(Locale.US, "%02dm%02ds", m, s)
+        val cleanExt = ext.trim().lowercase(Locale.US).ifBlank { "mkv" }
+        return "COMPARE_${base}_${cleanTag}_at_${stamp}.$cleanExt"
     }
 
     fun estimateFullSizeFromSample(

@@ -658,15 +658,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun runToolPreviewSample(inputUri: Uri, config: SmartCompressConfig) {
+    fun runToolPreviewSample(inputUri: Uri, config: SmartCompressConfig, startTimeInput: String = "") {
         if (_toolsState.value.running) return
         toolCancelFlag.set(false)
         val keepPreloaded = _toolsState.value.preloadedLibraryItem
+        val startNote = startTimeInput.trim().ifBlank { "Auto 35%" }
         _toolsState.value = ToolsUiState(
             running = true,
             activeTool = "10s Sample Preview",
-            statusMessage = "Encoding 10-second quality & size preview...",
-            logs = listOf("--- Starting 10s Sample Preview (${config.summary()}) ---"),
+            statusMessage = "Encoding 10-second quality & size preview (@ $startNote)...",
+            logs = listOf("--- Starting 10s Sample Preview (${config.summary()} @ $startNote) ---"),
             preloadedLibraryItem = keepPreloaded,
             previewResult = null
         )
@@ -674,6 +675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = repo.toolsRunner.runPreviewSample(
                 inputUri = inputUri,
                 config = config,
+                startTimeInput = startTimeInput,
                 onLog = { line ->
                     val nextLogs = (_toolsState.value.logs + line).takeLast(300)
                     _toolsState.value = _toolsState.value.copy(logs = nextLogs)
@@ -686,6 +688,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isError = !res.success,
                 previewResult = if (res.success) res else null
             )
+        }
+    }
+
+    fun saveCurrentPreviewSample() {
+        val current = _toolsState.value.previewResult ?: return
+        if (_toolsState.value.running) return
+        viewModelScope.launch {
+            _toolsState.value = _toolsState.value.copy(running = true, statusMessage = "Saving 10s sample to Downloads/MediaToolkit...")
+            val res = repo.toolsRunner.savePreviewSampleToDownloads(
+                preview = current,
+                onLog = { line ->
+                    val nextLogs = (_toolsState.value.logs + line).takeLast(300)
+                    _toolsState.value = _toolsState.value.copy(logs = nextLogs)
+                }
+            )
+            _toolsState.value = _toolsState.value.copy(
+                running = false,
+                statusMessage = res.message,
+                isError = !res.success,
+                lastOutputPath = if (res.success) res.outputPath else _toolsState.value.lastOutputPath,
+                lastOutputUri = if (res.success) res.outputUri else _toolsState.value.lastOutputUri,
+                previewResult = if (res.success) {
+                    current.copy(savedPath = res.outputPath, savedUri = res.outputUri)
+                } else current
+            )
+            if (res.success) refreshLibrary()
+        }
+    }
+
+    fun saveOriginalComparisonSample(inputUri: Uri) {
+        val current = _toolsState.value.previewResult ?: return
+        if (_toolsState.value.running) return
+        toolCancelFlag.set(false)
+        viewModelScope.launch {
+            _toolsState.value = _toolsState.value.copy(running = true, statusMessage = "Saving matching Original 10s clip for comparison...")
+            val res = repo.toolsRunner.saveOriginalSampleClipToDownloads(
+                inputUri = inputUri,
+                startSec = current.startSec,
+                durationSec = current.durationSec,
+                sourceName = current.sourceName,
+                onLog = { line ->
+                    val nextLogs = (_toolsState.value.logs + line).takeLast(300)
+                    _toolsState.value = _toolsState.value.copy(logs = nextLogs)
+                },
+                isCanceled = { toolCancelFlag.get() }
+            )
+            _toolsState.value = _toolsState.value.copy(
+                running = false,
+                statusMessage = res.message,
+                isError = !res.success,
+                lastOutputPath = if (res.success) res.outputPath else _toolsState.value.lastOutputPath,
+                lastOutputUri = if (res.success) res.outputUri else _toolsState.value.lastOutputUri,
+                previewResult = if (res.success) {
+                    current.copy(savedOriginalPath = res.outputPath, savedOriginalUri = res.outputUri)
+                } else current
+            )
+            if (res.success) refreshLibrary()
         }
     }
 

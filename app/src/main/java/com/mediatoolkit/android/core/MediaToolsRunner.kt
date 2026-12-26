@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 data class ToolRunResult(
     val success: Boolean,
@@ -292,33 +293,32 @@ class MediaToolsRunner(
             val label: String,
             val hwEncoder: String?,
             val use10Bit: Boolean,
-            val hwBFrames: Boolean
+            val hwBFrames: Boolean,
+            val applyHevcBsf: Boolean
         )
 
         fun buildAttempts(): List<EncodeAttempt> = when (config.codec) {
             VideoCodecChoice.HW_HEVC -> buildList {
-                if (config.prefer10Bit) {
-                    add(EncodeAttempt("Hardware HEVC 10-bit + B-frames", "hevc_mediacodec", use10Bit = true, hwBFrames = config.cinemaSharpTuning))
-                }
                 if (config.cinemaSharpTuning) {
-                    add(EncodeAttempt("Hardware HEVC 8-bit + B-frames", "hevc_mediacodec", use10Bit = false, hwBFrames = true))
+                    add(EncodeAttempt("Hardware HEVC VBR + B-frames + BT.709 VUI", "hevc_mediacodec", use10Bit = false, hwBFrames = true, applyHevcBsf = true))
                 }
-                add(EncodeAttempt("Hardware HEVC 8-bit VBR", "hevc_mediacodec", use10Bit = false, hwBFrames = false))
-                add(EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false))
+                add(EncodeAttempt("Hardware HEVC VBR + BT.709 VUI", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = true))
+                add(EncodeAttempt("Hardware HEVC VBR", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = false))
+                add(EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false, applyHevcBsf = false))
             }
             VideoCodecChoice.HW_AV1 -> listOf(
-                EncodeAttempt("Hardware AV1 VBR", "av1_mediacodec", use10Bit = false, hwBFrames = false),
-                EncodeAttempt("Hardware HEVC fallback", "hevc_mediacodec", use10Bit = false, hwBFrames = false),
-                EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false)
+                EncodeAttempt("Hardware AV1 VBR", "av1_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = false),
+                EncodeAttempt("Hardware HEVC fallback", "hevc_mediacodec", use10Bit = false, hwBFrames = false, applyHevcBsf = true),
+                EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false, applyHevcBsf = false)
             )
             VideoCodecChoice.HEVC_X265 -> buildList {
                 if (config.prefer10Bit) {
-                    add(EncodeAttempt("x265 10-Bit${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, use10Bit = true, hwBFrames = false))
+                    add(EncodeAttempt("x265 10-Bit${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, use10Bit = true, hwBFrames = false, applyHevcBsf = false))
                 }
-                add(EncodeAttempt("x265 8-Bit${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, use10Bit = false, hwBFrames = false))
+                add(EncodeAttempt("x265${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, use10Bit = false, hwBFrames = false, applyHevcBsf = false))
             }
             VideoCodecChoice.H264_X264 -> listOf(
-                EncodeAttempt("H.264 (libx264)", null, use10Bit = false, hwBFrames = false)
+                EncodeAttempt("H.264 (libx264)", null, use10Bit = false, hwBFrames = false, applyHevcBsf = false)
             )
         }
 
@@ -333,7 +333,8 @@ class MediaToolsRunner(
                 probe = probe,
                 hardwareEncoderName = attempt.hwEncoder,
                 use10Bit = attempt.use10Bit,
-                enableHwBFrames = attempt.hwBFrames
+                enableHwBFrames = attempt.hwBFrames,
+                applyHevcMetadataBsf = attempt.applyHevcBsf
             )
             onLog("Running FFmpeg (${attempt.label}) -> ${outputFile.name}...")
             val code = nativeTools.runProcess(
@@ -366,23 +367,26 @@ class MediaToolsRunner(
     suspend fun runPreviewSample(
         inputUri: Uri,
         config: SmartCompressConfig,
+        startTimeInput: String = "",
         onLog: (String) -> Unit,
         isCanceled: () -> Boolean
     ): PreviewSampleResult = withContext(Dispatchers.IO) {
         try {
+            val sourceDisplay = getDisplayName(inputUri)
             val inFile = stageUriCached(inputUri, onLog)
             val originalBytes = inFile.length()
             val probe = probeMedia(inFile)
             val sampleDur = if (probe.durationSec > 12.0) 10.0 else (probe.durationSec * 0.5).coerceAtLeast(3.0)
-            val sampleStart = if (probe.durationSec > 35.0) probe.durationSec * 0.35 else 0.0
+            val sampleStart = SmartEncoder.resolveSampleStartSec(startTimeInput, probe.durationSec, sampleDur)
 
             val previewDir = File(context.cacheDir, "previews").apply { mkdirs() }
             previewDir.listFiles()?.forEach { it.delete() }
             val ext = config.effectiveContainer()
             val outFile = File(previewDir, "sample_${System.currentTimeMillis()}.$ext")
 
+            val startLabel = FormatUtils.formatEta(sampleStart.toLong()).ifBlank { "00:00" }
             onLog(
-                "Encoding ${sampleDur.toInt()}s sample starting at ${FormatUtils.formatEta(sampleStart.toLong()).ifBlank { "00:00" }} " +
+                "Encoding ${sampleDur.toInt()}s sample starting at $startLabel " +
                     "(${config.summary()} • ${probe.colorPrimaries}/${probe.colorRange})..."
             )
 
@@ -390,33 +394,32 @@ class MediaToolsRunner(
                 val label: String,
                 val hwEncoder: String?,
                 val use10Bit: Boolean,
-                val hwBFrames: Boolean
+                val hwBFrames: Boolean,
+                val applyHevcBsf: Boolean
             )
 
             val attempts = when (config.codec) {
                 VideoCodecChoice.HW_HEVC -> buildList {
-                    if (config.prefer10Bit) {
-                        add(SampleAttempt("HW HEVC 10-bit + B-frames", "hevc_mediacodec", true, config.cinemaSharpTuning))
-                    }
                     if (config.cinemaSharpTuning) {
-                        add(SampleAttempt("HW HEVC 8-bit + B-frames", "hevc_mediacodec", false, true))
+                        add(SampleAttempt("HW HEVC VBR + B-frames + BT.709 VUI", "hevc_mediacodec", false, true, true))
                     }
-                    add(SampleAttempt("HW HEVC 8-bit VBR", "hevc_mediacodec", false, false))
-                    add(SampleAttempt("x265 fallback", null, false, false))
+                    add(SampleAttempt("HW HEVC VBR + BT.709 VUI", "hevc_mediacodec", false, false, true))
+                    add(SampleAttempt("HW HEVC VBR", "hevc_mediacodec", false, false, false))
+                    add(SampleAttempt("x265 fallback", null, false, false, false))
                 }
                 VideoCodecChoice.HW_AV1 -> listOf(
-                    SampleAttempt("HW AV1 VBR", "av1_mediacodec", false, false),
-                    SampleAttempt("HW HEVC fallback", "hevc_mediacodec", false, false),
-                    SampleAttempt("x265 fallback", null, false, false)
+                    SampleAttempt("HW AV1 VBR", "av1_mediacodec", false, false, false),
+                    SampleAttempt("HW HEVC fallback", "hevc_mediacodec", false, false, true),
+                    SampleAttempt("x265 fallback", null, false, false, false)
                 )
                 VideoCodecChoice.HEVC_X265 -> buildList {
                     if (config.prefer10Bit) {
-                        add(SampleAttempt("x265 10-Bit Cinema Sharp", null, true, false))
+                        add(SampleAttempt("x265 10-Bit Cinema Sharp", null, true, false, false))
                     }
-                    add(SampleAttempt("x265 8-Bit Cinema Sharp", null, false, false))
+                    add(SampleAttempt("x265${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, false, false, false))
                 }
                 VideoCodecChoice.H264_X264 -> listOf(
-                    SampleAttempt("H.264 (libx264)", null, false, false)
+                    SampleAttempt("H.264 (libx264)", null, false, false, false)
                 )
             }
 
@@ -432,9 +435,11 @@ class MediaToolsRunner(
                     hardwareEncoderName = attempt.hwEncoder,
                     use10Bit = attempt.use10Bit,
                     enableHwBFrames = attempt.hwBFrames,
+                    applyHevcMetadataBsf = attempt.applyHevcBsf,
                     sampleStartSec = sampleStart,
                     sampleDurationSec = sampleDur
                 )
+                onLog("Sample encoder: ${attempt.label}...")
                 val code = nativeTools.runProcess(nativeTools.ffmpegBinary, args, onLog, isCanceled)
                 if (!isCanceled() && code == 0 && outFile.isFile && outFile.length() > 0L) {
                     ok = true
@@ -455,10 +460,10 @@ class MediaToolsRunner(
             } else 0
 
             val msg = if (estFull > 0L) {
-                "10s sample ready (${FormatUtils.formatBytes(sampleBytes)}) • Estimated full size: ~${FormatUtils.formatBytes(estFull)} " +
+                "10s sample @ $startLabel (${FormatUtils.formatBytes(sampleBytes)}) • Estimated full size: ~${FormatUtils.formatBytes(estFull)} " +
                     "(from ${FormatUtils.formatBytes(originalBytes)}, ${if (savingsPct >= 0) "$savingsPct% smaller" else "${-savingsPct}% larger"})"
             } else {
-                "10s sample ready (${FormatUtils.formatBytes(sampleBytes)})"
+                "10s sample @ $startLabel (${FormatUtils.formatBytes(sampleBytes)})"
             }
             onLog("$msg ✓")
             PreviewSampleResult(
@@ -468,11 +473,102 @@ class MediaToolsRunner(
                 sampleSizeBytes = sampleBytes,
                 estimatedFullBytes = estFull,
                 originalBytes = originalBytes,
-                estimatedSavingsPct = savingsPct
+                estimatedSavingsPct = savingsPct,
+                startSec = sampleStart,
+                durationSec = sampleDur,
+                presetTag = config.shortTag(),
+                sourceName = sourceDisplay,
+                ext = ext
             )
         } catch (e: Exception) {
             onLog("ERROR: ${e.message}")
             PreviewSampleResult(false, e.message ?: "Preview failed")
+        }
+    }
+
+    /**
+     * Permanently exports a generated 10s preview sample to Downloads/MediaToolkit/COMPARE_*
+     * so the user can compare multiple presets side-by-side in any player and delete them later.
+     */
+    suspend fun savePreviewSampleToDownloads(
+        preview: PreviewSampleResult,
+        onLog: (String) -> Unit
+    ): ToolRunResult = withContext(Dispatchers.IO) {
+        try {
+            val f = File(preview.previewFilePath)
+            if (!f.isFile || f.length() <= 0L) {
+                return@withContext ToolRunResult(false, "Sample file expired — tap Test 10s Sample again.")
+            }
+            val filename = SmartEncoder.buildCompareSampleFilename(
+                sourceDisplayName = preview.sourceName,
+                tag = preview.presetTag.ifBlank { "sample" },
+                startSec = preview.startSec,
+                ext = preview.ext
+            )
+            val (path, uriStr, bytes) = engine.exportToPublicDownloads(f, filename)
+            if (bytes <= 0L) return@withContext ToolRunResult(false, "Failed to save sample (0 KB).")
+            onLog("Saved comparison sample -> $path (${FormatUtils.formatBytes(bytes)}) ✓")
+            ToolRunResult(true, "Saved -> $filename (${FormatUtils.formatBytes(bytes)})", path, uriStr, bytes)
+        } catch (e: Exception) {
+            onLog("ERROR saving sample: ${e.message}")
+            ToolRunResult(false, e.message ?: "Failed to save sample")
+        }
+    }
+
+    /**
+     * Losslessly extracts the exact same 10-second slice from the original video (`-c copy`)
+     * to Downloads/MediaToolkit/COMPARE_<name>_ORIGINAL_at_<time>.mkv for side-by-side A/B comparison.
+     */
+    suspend fun saveOriginalSampleClipToDownloads(
+        inputUri: Uri,
+        startSec: Double,
+        durationSec: Double,
+        sourceName: String,
+        onLog: (String) -> Unit,
+        isCanceled: () -> Boolean
+    ): ToolRunResult = withContext(Dispatchers.IO) {
+        val workDir = newWorkDir()
+        try {
+            val inFile = stageUriCached(inputUri, onLog)
+            val origExt = sourceName.substringAfterLast('.', "mkv")
+                .lowercase(Locale.US)
+                .takeIf { it in setOf("mkv", "mp4", "webm", "mov", "ts") } ?: "mkv"
+            val filename = SmartEncoder.buildCompareSampleFilename(
+                sourceDisplayName = sourceName.ifBlank { getDisplayName(inputUri) },
+                tag = "ORIGINAL",
+                startSec = startSec,
+                ext = origExt
+            )
+            val outFile = File(workDir, filename)
+            val args = mutableListOf("-hide_banner", "-y")
+            if (startSec > 0.0) {
+                args += listOf("-ss", String.format(Locale.US, "%.2f", startSec))
+            }
+            args += listOf(
+                "-i", inFile.absolutePath,
+                "-t", String.format(Locale.US, "%.2f", durationSec.coerceAtLeast(3.0)),
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                "-c", "copy"
+            )
+            if (origExt == "mp4") args += listOf("-movflags", "+faststart")
+            args += outFile.absolutePath
+
+            onLog("Extracting lossless Original ${durationSec.toInt()}s reference clip -> $filename...")
+            val code = nativeTools.runProcess(nativeTools.ffmpegBinary, args, onLog, isCanceled)
+            if (isCanceled()) return@withContext ToolRunResult(false, "Canceled.")
+            if (code != 0 || !outFile.isFile || outFile.length() <= 0L) {
+                return@withContext ToolRunResult(false, "Failed to extract original reference clip (exit $code).")
+            }
+            val (path, uriStr, bytes) = engine.exportToPublicDownloads(outFile, filename)
+            if (bytes <= 0L) return@withContext ToolRunResult(false, "Export verification failed (0 KB).")
+            onLog("Saved original reference -> $path (${FormatUtils.formatBytes(bytes)}) ✓")
+            ToolRunResult(true, "Saved -> $filename (${FormatUtils.formatBytes(bytes)})", path, uriStr, bytes)
+        } catch (e: Exception) {
+            onLog("ERROR extracting original clip: ${e.message}")
+            ToolRunResult(false, e.message ?: "Failed to extract original clip")
+        } finally {
+            workDir.deleteRecursively()
         }
     }
 

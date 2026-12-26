@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -355,6 +357,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
     var trimReencode by remember { mutableStateOf(false) }
     var audioMode by remember { mutableStateOf("m4a_aac") }
     var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_HQ)) }
+    var sampleStartTime by remember { mutableStateOf("") } // blank = Auto (35%), or "12:30", "0:48:37", "50%"
     var decryptKeys by remember { mutableStateOf("") }
 
     // Auto-fill when user taps "Compress" from the Library tab!
@@ -552,6 +555,57 @@ fun ToolsScreen(viewModel: MainViewModel) {
                         enabled = !ts.running
                     )
 
+                    // Pick which 10 seconds of the video to test
+                    Spacer(Modifier.height(10.dp))
+                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "10s Sample Test Position (pick any scene to compare)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            OutlinedTextField(
+                                value = sampleStartTime,
+                                onValueChange = { sampleStartTime = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("Start time (blank = Auto 35%)") },
+                                placeholder = { Text("e.g. 0:45, 12:30, 1:05:00, or 50%") },
+                                singleLine = true,
+                                enabled = !ts.running,
+                                trailingIcon = if (sampleStartTime.isNotBlank()) {
+                                    {
+                                        IconButton(onClick = { sampleStartTime = "" }, enabled = !ts.running) {
+                                            Icon(Icons.Default.Clear, null, Modifier.size(16.dp))
+                                        }
+                                    }
+                                } else null
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                listOf(
+                                    "" to "Auto (35%)",
+                                    "00:00" to "00:00",
+                                    "15%" to "15%",
+                                    "50%" to "50%",
+                                    "75%" to "75%"
+                                ).forEach { (value, label) ->
+                                    FilterChip(
+                                        selected = sampleStartTime.trim().equals(value, ignoreCase = true),
+                                        onClick = { sampleStartTime = value },
+                                        label = { Text(label, fontSize = 11.sp) },
+                                        enabled = !ts.running
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Safe auto-delete switch when preloaded from Library
                     ts.preloadedLibraryItem?.let { libItem ->
                         Spacer(Modifier.height(8.dp))
@@ -629,7 +683,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
                                 Toast.makeText(context, "Select a video first.", Toast.LENGTH_SHORT).show()
                                 return@OutlinedButton
                             }
-                            viewModel.runToolPreviewSample(uri, smartConfig)
+                            viewModel.runToolPreviewSample(uri, smartConfig, sampleStartTime)
                         },
                         enabled = !ts.running && primaryUri != null
                     ) {
@@ -698,34 +752,78 @@ fun ToolsScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // 10-second Quality & Size Preview result card
+            // 10-second Quality & Size Preview result card (with Save Sample + Save Original 10s for side-by-side comparison)
             ts.previewResult?.let { prev ->
                 Spacer(Modifier.height(10.dp))
+                val stampText = FormatUtils.formatEta(prev.startSec.toLong()).ifBlank { "00:00" }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
                 ) {
-                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("10s Preview Ready", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "10s Preview Ready @ $stampText${if (prev.presetTag.isNotBlank()) " • ${prev.presetTag}" else ""}",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                         Text(prev.message, fontSize = 12.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                        Button(onClick = {
-                            try {
-                                val f = File(prev.previewFilePath)
-                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uri, "video/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(onClick = {
+                                try {
+                                    val f = File(prev.previewFilePath)
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, "video/*")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Play 10s Sample"))
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "Could not open sample: ${e.message}", Toast.LENGTH_SHORT).show()
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Play 10s Sample"))
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Could not open sample: ${e.message}", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Play Sample")
                             }
-                        }) {
-                            Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Play 10s Sample")
+
+                            OutlinedButton(
+                                onClick = { viewModel.saveCurrentPreviewSample() },
+                                enabled = !ts.running && prev.savedPath.isBlank()
+                            ) {
+                                Icon(
+                                    if (prev.savedPath.isNotBlank()) Icons.Default.Check else Icons.Default.Save,
+                                    null,
+                                    Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (prev.savedPath.isNotBlank()) "Saved Sample" else "Save Sample")
+                            }
+
+                            if (primaryUri != null) {
+                                OutlinedButton(
+                                    onClick = { primaryUri?.let { viewModel.saveOriginalComparisonSample(it) } },
+                                    enabled = !ts.running && prev.savedOriginalPath.isBlank()
+                                ) {
+                                    Icon(
+                                        if (prev.savedOriginalPath.isNotBlank()) Icons.Default.Check else Icons.Default.Save,
+                                        null,
+                                        Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (prev.savedOriginalPath.isNotBlank()) "Saved Original" else "Save Original 10s")
+                                }
+                            }
                         }
+                        Text(
+                            "Saved clips go to Downloads/MediaToolkit as COMPARE_* so you can compare presets side-by-side and delete them later.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        )
                     }
                 }
             }

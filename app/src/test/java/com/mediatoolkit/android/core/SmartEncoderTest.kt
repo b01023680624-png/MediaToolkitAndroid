@@ -71,7 +71,7 @@ class SmartEncoderTest {
         )
         assertTrue("Expected ~1250-1400 kbps, got $targetKbps", targetKbps in 1200..1450)
 
-        // Fix B + Fix A: Hardware HEVC HQ (~2350 kbps VBR + 10-bit + B-frames + BT.709 color lock)
+        // Hardware HEVC HQ (~2500 kbps VBR + -strict experimental -bf 2 + hevc_metadata VUI + BT.709 color lock)
         val hwHqCfg = SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_HQ)
         val hwHqArgs = SmartEncoder.buildFfmpegArgs(
             inputFile = File("/tmp/in.mkv"),
@@ -79,8 +79,9 @@ class SmartEncoderTest {
             config = hwHqCfg,
             probe = probe,
             hardwareEncoderName = "hevc_mediacodec",
-            use10Bit = true,
-            enableHwBFrames = true
+            use10Bit = false,
+            enableHwBFrames = true,
+            applyHevcMetadataBsf = true
         )
         assertTrue(hwHqArgs.contains("hevc_mediacodec"))
         assertTrue(hwHqArgs.contains("-ndk_codec"))
@@ -88,9 +89,18 @@ class SmartEncoderTest {
         assertTrue(hwHqArgs.contains("vbr"))
         assertTrue(hwHqArgs.contains("-g"))
         assertTrue(hwHqArgs.contains("120"))
-        assertTrue(hwHqArgs.contains("p010le"))
-        assertTrue(hwHqArgs.contains("main10"))
+        assertTrue(hwHqArgs.contains("yuv420p"))
+        assertFalse(hwHqArgs.contains("p010le"))
+        assertTrue(hwHqArgs.contains("-strict"))
+        assertTrue(hwHqArgs.contains("experimental"))
         assertTrue(hwHqArgs.contains("-bf"))
+        assertTrue(hwHqArgs.contains("-bsf:v"))
+        val bsfIdx = hwHqArgs.indexOf("-bsf:v")
+        assertTrue(bsfIdx >= 0)
+        assertEquals(
+            "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+            hwHqArgs[bsfIdx + 1]
+        )
         assertTrue(hwHqArgs.contains("-color_primaries"))
         assertTrue(hwHqArgs.contains("bt709"))
         assertTrue(hwHqArgs.contains("-color_range"))
@@ -101,7 +111,7 @@ class SmartEncoderTest {
         val fastKbps = SmartEncoder.computeHwBitrateKbps(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST), probe, isAv1 = false)
         assertTrue("Expected HW HQ ($hqKbps) > HW Compact ($fastKbps)", hqKbps > fastKbps)
 
-        // Fix C + Fix A: x265 10-Bit Cinema Sharp (yuv420p10le + no-sao + deblock -1,-1 + AQ3 + BT.709 VUI)
+        // x265 Cinema Sharp (no-sao + deblock -1,-1 + AQ3 + BT.709 VUI)
         val cinemaCfg = SmartCompressConfig.fromPreset(CompressPresetId.HEVC_10BIT_CINEMA)
         val cinemaArgs = SmartEncoder.buildFfmpegArgs(
             inputFile = File("/tmp/in.mkv"),
@@ -109,11 +119,10 @@ class SmartEncoderTest {
             config = cinemaCfg,
             probe = probe,
             hardwareEncoderName = null,
-            use10Bit = true
+            use10Bit = false
         )
         assertTrue(cinemaArgs.contains("libx265"))
-        assertTrue(cinemaArgs.contains("yuv420p10le"))
-        assertTrue(cinemaArgs.contains("main10"))
+        assertTrue(cinemaArgs.contains("yuv420p"))
         val x265ParamIdx = cinemaArgs.indexOf("-x265-params")
         assertTrue(x265ParamIdx >= 0)
         val x265Params = cinemaArgs[x265ParamIdx + 1]
@@ -133,6 +142,29 @@ class SmartEncoderTest {
         // 10s sample estimation
         val estFull = SmartEncoder.estimateFullSizeFromSample(2L * 1024L * 1024L, 10.0, 8335.0)
         assertTrue(estFull in 1_650_000_000L..1_800_000_000L)
+    }
+
+    @Test
+    fun parsesCustomSampleTimestampsAndBuildsCompareFilenames() {
+        assertEquals(90.0, SmartEncoder.parseTimestampToSeconds("90")!!, 0.01)
+        assertEquals(750.0, SmartEncoder.parseTimestampToSeconds("12:30")!!, 0.01)
+        assertEquals(4520.5, SmartEncoder.parseTimestampToSeconds("1:15:20.5")!!, 0.01)
+
+        // Percentage & clamping inside movie duration
+        assertEquals(4167.34, SmartEncoder.resolveSampleStartSec("50%", 8334.68, 10.0), 0.1)
+        assertEquals(2917.0, SmartEncoder.resolveSampleStartSec("48:37", 8334.68, 10.0), 0.1)
+        // Clamped near end so 10s sample doesn't run past EOF
+        assertEquals(57.8, SmartEncoder.resolveSampleStartSec("02:00", 67.8, 10.0), 0.1)
+
+        // COMPARE_ filename formatting
+        assertEquals(
+            "COMPARE_my_movie_HW_HEVC_HQ_at_48m37s.mkv",
+            SmartEncoder.buildCompareSampleFilename("my_movie.mkv", "HW_HEVC_HQ", 2917.0, "mkv")
+        )
+        assertEquals(
+            "COMPARE_my_movie_ORIGINAL_at_1h05m02s.mkv",
+            SmartEncoder.buildCompareSampleFilename("my_movie.mkv", "ORIGINAL", 3902.0, "mkv")
+        )
     }
 
     @Test
