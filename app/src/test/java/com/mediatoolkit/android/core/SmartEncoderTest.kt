@@ -134,4 +134,37 @@ class SmartEncoderTest {
         val estFull = SmartEncoder.estimateFullSizeFromSample(2L * 1024L * 1024L, 10.0, 8335.0)
         assertTrue(estFull in 1_650_000_000L..1_800_000_000L)
     }
+
+    @Test
+    fun smartCompressConfigSerializesAndRestoresCustomOptionsCleanly() {
+        val custom = SmartCompressConfig(
+            presetId = CompressPresetId.CUSTOM,
+            codec = VideoCodecChoice.HEVC_X265,
+            crf = 21,
+            targetSizeMb = 1650,
+            speedPreset = "medium",
+            maxHeight = 720,
+            container = "mkv",
+            audioChoice = AudioEncodeChoice.OPUS_96,
+            keepAllStreams = true,
+            prefer10Bit = true,
+            cinemaSharpTuning = true
+        )
+        val json = custom.toJson()
+        val restored = SmartCompressConfig.fromJson(json)
+        assertEquals(CompressPresetId.CUSTOM, restored.presetId)
+        assertEquals(VideoCodecChoice.HEVC_X265, restored.codec)
+        assertEquals(21, restored.crf)
+        assertEquals(1650, restored.targetSizeMb)
+        assertEquals("medium", restored.speedPreset)
+        assertEquals(720, restored.maxHeight)
+        assertEquals(AudioEncodeChoice.OPUS_96, restored.audioChoice)
+        assertTrue(restored.prefer10Bit)
+        assertTrue(restored.cinemaSharpTuning)
+
+        // Fallback when JSON is empty uses fallbackPresetId
+        val fallback = SmartCompressConfig.fromJson("", CompressPresetId.HEVC_10BIT_CINEMA.name)
+        assertEquals(CompressPresetId.HEVC_10BIT_CINEMA, fallback.presetId)
+        assertEquals(VideoCodecChoice.HEVC_X265, fallback.codec)
+    }
 }

@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.mediatoolkit.android.core.AudioEncodeChoice
 import com.mediatoolkit.android.core.BatchCommandSplitter
+import com.mediatoolkit.android.core.CompressPresetCategory
 import com.mediatoolkit.android.core.CompressPresetId
 import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.LibraryMediaItem
@@ -354,8 +355,6 @@ fun ToolsScreen(viewModel: MainViewModel) {
     var trimReencode by remember { mutableStateOf(false) }
     var audioMode by remember { mutableStateOf("m4a_aac") }
     var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_HQ)) }
-    var useTargetSizeMode by remember { mutableStateOf(false) }
-    var targetSizeMbText by remember { mutableStateOf("1500") }
     var decryptKeys by remember { mutableStateOf("") }
 
     // Auto-fill when user taps "Compress" from the Library tab!
@@ -399,16 +398,6 @@ fun ToolsScreen(viewModel: MainViewModel) {
         if (uri != null) {
             subUri = uri
             subName = viewModel.repo.toolsRunner.getDisplayName(uri)
-        }
-    }
-
-    val effectiveSmartConfig = remember(smartConfig, useTargetSizeMode, targetSizeMbText) {
-        if (smartConfig.presetId == CompressPresetId.CUSTOM && useTargetSizeMode) {
-            smartConfig.copy(targetSizeMb = (targetSizeMbText.toIntOrNull() ?: 1500).coerceIn(50, 50000))
-        } else if (smartConfig.presetId == CompressPresetId.CUSTOM) {
-            smartConfig.copy(targetSizeMb = 0)
-        } else {
-            smartConfig
         }
     }
 
@@ -553,177 +542,15 @@ fun ToolsScreen(viewModel: MainViewModel) {
                     }
                 }
 
-                3 -> { // Smart Compress (HEVC / HW HEVC / Target Size / Preserves ALL Audio & Subs)
+                3 -> { // Smart Compress (Sorted Categories + Clear Badges + Clean Custom Controls)
                     Spacer(Modifier.height(10.dp))
-                    Text("Compression Preset", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(4.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        CompressPresetId.entries.forEach { preset ->
-                            FilterChip(
-                                selected = smartConfig.presetId == preset,
-                                onClick = {
-                                    smartConfig = SmartCompressConfig.fromPreset(
-                                        preset = preset,
-                                        deleteOriginal = smartConfig.deleteOriginalAfterVerified
-                                    )
-                                },
-                                label = { Text(preset.label, fontSize = 12.sp) },
-                                enabled = !ts.running
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        smartConfig.presetId.subtitle,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    SmartCompressOptionsPanel(
+                        config = smartConfig,
+                        onConfigChange = { updated ->
+                            smartConfig = updated.copy(deleteOriginalAfterVerified = smartConfig.deleteOriginalAfterVerified)
+                        },
+                        enabled = !ts.running
                     )
-
-                    if (smartConfig.presetId == CompressPresetId.CUSTOM) {
-                        Spacer(Modifier.height(10.dp))
-                        HorizontalDivider()
-                        Spacer(Modifier.height(8.dp))
-
-                        Text("Video Codec", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            VideoCodecChoice.entries.forEach { codec ->
-                                FilterChip(
-                                    selected = smartConfig.codec == codec,
-                                    onClick = { smartConfig = smartConfig.copy(codec = codec) },
-                                    label = { Text(codec.label, fontSize = 11.sp) },
-                                    enabled = !ts.running
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = !useTargetSizeMode,
-                                onClick = { useTargetSizeMode = false },
-                                label = { Text("Quality (CRF)") },
-                                enabled = !ts.running
-                            )
-                            FilterChip(
-                                selected = useTargetSizeMode,
-                                onClick = { useTargetSizeMode = true },
-                                label = { Text("Target File Size (MB)") },
-                                enabled = !ts.running
-                            )
-                        }
-
-                        if (!useTargetSizeMode) {
-                            Text(
-                                "Quality CRF: ${smartConfig.crf}  (${when {
-                                    smartConfig.crf <= 22 -> "Very High Quality / Larger"
-                                    smartConfig.crf <= 25 -> "Sweet Spot / Near-Lossless"
-                                    smartConfig.crf <= 28 -> "Balanced / Compact"
-                                    else -> "Maximum Compression"
-                                }})",
-                                fontSize = 12.sp
-                            )
-                            Slider(
-                                value = smartConfig.crf.toFloat(),
-                                onValueChange = { smartConfig = smartConfig.copy(crf = it.toInt()) },
-                                valueRange = 18f..32f,
-                                steps = 13,
-                                enabled = !ts.running
-                            )
-                        } else {
-                            OutlinedTextField(
-                                value = targetSizeMbText,
-                                onValueChange = { targetSizeMbText = it.filter { ch -> ch.isDigit() } },
-                                modifier = Modifier.fillMaxWidth(),
-                                label = { Text("Target Output Size (MB) — e.g. 1500 for ~1.5 GB") },
-                                singleLine = true,
-                                enabled = !ts.running
-                            )
-                        }
-
-                        Spacer(Modifier.height(6.dp))
-                        Text("Resolution", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(0 to "Keep Original", 1080 to "1080p", 720 to "720p", 480 to "480p").forEach { (h, lbl) ->
-                                FilterChip(
-                                    selected = smartConfig.maxHeight == h,
-                                    onClick = { smartConfig = smartConfig.copy(maxHeight = h) },
-                                    label = { Text(lbl, fontSize = 11.sp) },
-                                    enabled = !ts.running
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(6.dp))
-                        Text("Encode Speed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("veryfast" to "Very Fast", "fast" to "Fast (Balanced)", "medium" to "Medium (Smallest)").forEach { (sp, lbl) ->
-                                FilterChip(
-                                    selected = smartConfig.speedPreset == sp,
-                                    onClick = { smartConfig = smartConfig.copy(speedPreset = sp) },
-                                    label = { Text(lbl, fontSize = 11.sp) },
-                                    enabled = !ts.running
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(6.dp))
-                        Text("Audio", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AudioEncodeChoice.entries.forEach { aud ->
-                                FilterChip(
-                                    selected = smartConfig.audioChoice == aud,
-                                    onClick = { smartConfig = smartConfig.copy(audioChoice = aud) },
-                                    label = { Text(aud.label, fontSize = 11.sp) },
-                                    enabled = !ts.running
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Container:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            FilterChip(
-                                selected = smartConfig.effectiveContainer() == "mkv",
-                                onClick = { smartConfig = smartConfig.copy(container = "mkv") },
-                                label = { Text("MKV (All Subs)") },
-                                enabled = !ts.running
-                            )
-                            FilterChip(
-                                selected = smartConfig.effectiveContainer() == "mp4",
-                                onClick = { smartConfig = smartConfig.copy(container = "mp4") },
-                                label = { Text("MP4") },
-                                enabled = !ts.running && smartConfig.audioChoice != AudioEncodeChoice.OPUS_96
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = smartConfig.keepAllStreams,
-                                onCheckedChange = { smartConfig = smartConfig.copy(keepAllStreams = it) },
-                                enabled = !ts.running
-                            )
-                            Text("Preserve all audio & subtitle tracks", fontSize = 12.sp)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = smartConfig.prefer10Bit,
-                                onCheckedChange = { smartConfig = smartConfig.copy(prefer10Bit = it) },
-                                enabled = !ts.running
-                            )
-                            Text("Prefer 10-bit (Main10) for richer colors (auto-fallback to 8-bit)", fontSize = 12.sp)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = smartConfig.cinemaSharpTuning,
-                                onCheckedChange = { smartConfig = smartConfig.copy(cinemaSharpTuning = it) },
-                                enabled = !ts.running
-                            )
-                            Text("Cinema Sharp tuning (no-SAO on x265 / B-frames on HW)", fontSize = 12.sp)
-                        }
-                    }
 
                     // Safe auto-delete switch when preloaded from Library
                     ts.preloadedLibraryItem?.let { libItem ->
@@ -802,7 +629,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
                                 Toast.makeText(context, "Select a video first.", Toast.LENGTH_SHORT).show()
                                 return@OutlinedButton
                             }
-                            viewModel.runToolPreviewSample(uri, effectiveSmartConfig)
+                            viewModel.runToolPreviewSample(uri, smartConfig)
                         },
                         enabled = !ts.running && primaryUri != null
                     ) {
@@ -823,7 +650,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
                             0 -> viewModel.runToolRemux(uri, audioUri, subUri, outputName, remuxFormat)
                             1 -> viewModel.runToolTrim(uri, trimStart, trimEnd, trimReencode, outputName)
                             2 -> viewModel.runToolExtractAudio(uri, audioMode, outputName)
-                            3 -> viewModel.runToolSmartCompress(uri, effectiveSmartConfig, outputName, ts.preloadedLibraryItem)
+                            3 -> viewModel.runToolSmartCompress(uri, smartConfig, outputName, ts.preloadedLibraryItem)
                             4 -> viewModel.runToolDecrypt(uri, decryptKeys, outputName)
                             5 -> viewModel.runToolInspect(uri)
                         }
@@ -1273,6 +1100,306 @@ fun SendLogDialog(
                 }) { Text("Share Text") }
                 TextButton(onClick = onDismiss, enabled = !state.uploading) { Text("Close") }
             }
+        }
+    )
+}
+
+// ── Sorted, Clear Smart Compress Options Panel & Reusable Dialog ─────────────────
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SmartCompressOptionsPanel(
+    config: SmartCompressConfig,
+    onConfigChange: (SmartCompressConfig) -> Unit,
+    enabled: Boolean = true
+) {
+    var targetSizeInput by remember(config.presetId) {
+        mutableStateOf(if (config.targetSizeMb > 0) config.targetSizeMb.toString() else "1500")
+    }
+    var useTargetSize by remember(config.presetId) {
+        mutableStateOf(config.targetSizeMb > 0)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Sorted preset categories
+        CompressPresetCategory.entries.forEach { cat ->
+            val presetsInCat = CompressPresetId.entries.filter { it.category == cat }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = cat.title,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    presetsInCat.forEach { preset ->
+                        FilterChip(
+                            selected = config.presetId == preset,
+                            onClick = {
+                                if (preset == CompressPresetId.CUSTOM) {
+                                    onConfigChange(config.copy(presetId = CompressPresetId.CUSTOM))
+                                } else {
+                                    onConfigChange(SmartCompressConfig.fromPreset(preset))
+                                }
+                            },
+                            label = { Text(preset.label, fontSize = 12.sp) },
+                            enabled = enabled
+                        )
+                    }
+                }
+            }
+        }
+
+        // Clear Selected Preset Summary Card with Speed & Savings Badges
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                        Text(
+                            text = config.presetId.speedBadge,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Text(
+                            text = config.presetId.savingsBadge,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.surface) {
+                        Text(
+                            text = "BT.709 Color Lock",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                Text(
+                    text = config.presetId.subtitle,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Clean, Grouped Custom Settings Panel
+        if (config.presetId == CompressPresetId.CUSTOM) {
+            HorizontalDivider()
+
+            // Group 1: Video Encoder & Quality
+            Text("1. Video Encoder & Quality", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                VideoCodecChoice.entries.forEach { codec ->
+                    FilterChip(
+                        selected = config.codec == codec,
+                        onClick = { onConfigChange(config.copy(codec = codec)) },
+                        label = { Text(codec.label, fontSize = 11.sp) },
+                        enabled = enabled
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !useTargetSize,
+                    onClick = {
+                        useTargetSize = false
+                        onConfigChange(config.copy(targetSizeMb = 0))
+                    },
+                    label = { Text("Quality (CRF)", fontSize = 12.sp) },
+                    enabled = enabled
+                )
+                FilterChip(
+                    selected = useTargetSize,
+                    onClick = {
+                        useTargetSize = true
+                        val mb = (targetSizeInput.toIntOrNull() ?: 1500).coerceIn(50, 50000)
+                        onConfigChange(config.copy(targetSizeMb = mb))
+                    },
+                    label = { Text("Target Size (MB)", fontSize = 12.sp) },
+                    enabled = enabled
+                )
+            }
+
+            if (!useTargetSize) {
+                Text(
+                    text = "Quality Level (CRF ${config.crf}): ${when {
+                        config.crf <= 20 -> "Near-Lossless (Larger)"
+                        config.crf <= 23 -> "Sharp / High Quality"
+                        config.crf <= 26 -> "Balanced / Compact"
+                        else -> "Smallest Size"
+                    }}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = config.crf.toFloat(),
+                    onValueChange = { onConfigChange(config.copy(crf = it.toInt(), targetSizeMb = 0)) },
+                    valueRange = 18f..32f,
+                    steps = 13,
+                    enabled = enabled
+                )
+            } else {
+                OutlinedTextField(
+                    value = targetSizeInput,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }
+                        targetSizeInput = digits
+                        val mb = digits.toIntOrNull() ?: 0
+                        if (mb >= 50) {
+                            onConfigChange(config.copy(targetSizeMb = mb.coerceAtMost(50000)))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Target Output Size in MB (e.g. 1500 = ~1.5 GB)") },
+                    singleLine = true,
+                    enabled = enabled
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = config.prefer10Bit,
+                    onCheckedChange = { onConfigChange(config.copy(prefer10Bit = it)) },
+                    enabled = enabled
+                )
+                Text("Prefer 10-bit (Main10) colors (auto-fallback to 8-bit)", fontSize = 12.sp)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = config.cinemaSharpTuning,
+                    onCheckedChange = { onConfigChange(config.copy(cinemaSharpTuning = it)) },
+                    enabled = enabled
+                )
+                Text("Cinema Sharp tuning (no-SAO on x265 / B-frames on HW)", fontSize = 12.sp)
+            }
+
+            HorizontalDivider()
+
+            // Group 2: Resolution & CPU Speed
+            Text("2. Resolution${if (config.codec == VideoCodecChoice.HEVC_X265 || config.codec == VideoCodecChoice.H264_X264) " & CPU Speed" else ""}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf(0 to "Keep Original", 1080 to "1080p", 720 to "720p", 480 to "480p").forEach { (h, lbl) ->
+                    FilterChip(
+                        selected = config.maxHeight == h,
+                        onClick = { onConfigChange(config.copy(maxHeight = h)) },
+                        label = { Text(lbl, fontSize = 11.sp) },
+                        enabled = enabled
+                    )
+                }
+            }
+            if (config.codec == VideoCodecChoice.HEVC_X265 || config.codec == VideoCodecChoice.H264_X264) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf("veryfast" to "Very Fast", "fast" to "Fast (Balanced)", "medium" to "Medium (Smallest)").forEach { (sp, lbl) ->
+                        FilterChip(
+                            selected = config.speedPreset == sp,
+                            onClick = { onConfigChange(config.copy(speedPreset = sp)) },
+                            label = { Text(lbl, fontSize = 11.sp) },
+                            enabled = enabled
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            // Group 3: Audio, Container & Subtitles
+            Text("3. Audio, Container & Subtitles", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AudioEncodeChoice.entries.forEach { aud ->
+                    FilterChip(
+                        selected = config.audioChoice == aud,
+                        onClick = { onConfigChange(config.copy(audioChoice = aud)) },
+                        label = { Text(aud.label, fontSize = 11.sp) },
+                        enabled = enabled
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Container:", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                FilterChip(
+                    selected = config.effectiveContainer() == "mkv",
+                    onClick = { onConfigChange(config.copy(container = "mkv")) },
+                    label = { Text("MKV (All Subs)", fontSize = 11.sp) },
+                    enabled = enabled
+                )
+                FilterChip(
+                    selected = config.effectiveContainer() == "mp4",
+                    onClick = { onConfigChange(config.copy(container = "mp4")) },
+                    label = { Text("MP4", fontSize = 11.sp) },
+                    enabled = enabled && config.audioChoice != AudioEncodeChoice.OPUS_96
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = config.keepAllStreams,
+                    onCheckedChange = { onConfigChange(config.copy(keepAllStreams = it)) },
+                    enabled = enabled
+                )
+                Text("Preserve all audio & subtitle tracks", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+fun CompressOptionsDialog(
+    initialConfig: SmartCompressConfig,
+    onSave: (SmartCompressConfig) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var draft by remember(initialConfig) { mutableStateOf(initialConfig) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Auto-Compress Options", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Choose the preset or Custom settings used automatically after downloads finish:",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SmartCompressOptionsPanel(
+                    config = draft,
+                    onConfigChange = { draft = it },
+                    enabled = true
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(draft) }) {
+                Text("Save Options")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
 }

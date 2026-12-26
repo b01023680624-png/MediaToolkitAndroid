@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -534,20 +535,68 @@ fun DownloadScreen(
                 Switch(checked = ui.autoMux, onCheckedChange = { viewModel.updateAutoMux(it) })
             }
             Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            var showCompressDialog by remember { mutableStateOf(false) }
+            if (showCompressDialog) {
+                CompressOptionsDialog(
+                    initialConfig = ui.autoCompressConfig,
+                    onSave = { cfg ->
+                        viewModel.updateAutoCompressConfig(cfg)
+                        showCompressDialog = false
+                    },
+                    onDismiss = { showCompressDialog = false }
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (ui.autoCompress) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Auto-Compress After Download", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        "Preset: ${ui.compressPresetId.label} (keeps all audio & subs)",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Auto-Compress After Download", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (ui.autoCompress) ui.autoCompressConfig.summary()
+                                else "Off — saves lossless muxed file",
+                                fontSize = 11.sp,
+                                color = if (ui.autoCompress) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(checked = ui.autoCompress, onCheckedChange = { viewModel.updateAutoCompress(it) })
+                    }
+
+                    if (ui.autoCompress) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(
+                                CompressPresetId.HW_HEVC_HQ,
+                                CompressPresetId.HW_HEVC_FAST,
+                                CompressPresetId.HEVC_10BIT_CINEMA
+                            ).forEach { preset ->
+                                FilterChip(
+                                    selected = ui.autoCompressConfig.presetId == preset,
+                                    onClick = { viewModel.updateAutoCompressConfig(com.mediatoolkit.android.core.SmartCompressConfig.fromPreset(preset)) },
+                                    label = { Text(preset.label, fontSize = 11.sp) }
+                                )
+                            }
+                            OutlinedButton(onClick = { showCompressDialog = true }) {
+                                Icon(Icons.Default.Tune, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (ui.autoCompressConfig.presetId == CompressPresetId.CUSTOM) "Edit Custom"
+                                    else "All / Custom...",
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
                 }
-                Switch(checked = ui.autoCompress, onCheckedChange = { viewModel.updateAutoCompress(it) })
             }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -1706,7 +1755,7 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
         }
 
         // Smart Re-Encoder / Auto-Compress Settings Card
-        SectionCard(title = "Auto-Compress After Download (Smart HEVC)") {
+        SectionCard(title = "Auto-Compress After Download") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1715,33 +1764,18 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                 Column(Modifier.weight(1f)) {
                     Text("Auto-Compress New Downloads", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        "Automatically shrink finished downloads in the background while preserving all audio & subtitle tracks.",
+                        "Automatically shrink finished downloads while keeping all audio & subtitle tracks.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Switch(checked = ui.autoCompress, onCheckedChange = { viewModel.updateAutoCompress(it) })
             }
-            Spacer(Modifier.height(8.dp))
-            Text("Default Compression Preset", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(4.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                CompressPresetId.entries.filter { it != CompressPresetId.CUSTOM }.forEach { preset ->
-                    FilterChip(
-                        selected = ui.compressPresetId == preset,
-                        onClick = { viewModel.updateDefaultCompressPreset(preset) },
-                        label = { Text(preset.label, fontSize = 11.sp) }
-                    )
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                ui.compressPresetId.subtitle,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            Spacer(Modifier.height(10.dp))
+            SmartCompressOptionsPanel(
+                config = ui.autoCompressConfig,
+                onConfigChange = { viewModel.updateAutoCompressConfig(it) },
+                enabled = true
             )
         }
     }

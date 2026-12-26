@@ -439,12 +439,7 @@ class DownloadEngine(
         var exportSource: File = stagedFinal
         val isVideoCandidate = stagedFinal.extension.lowercase() in setOf("mp4", "mkv", "ts", "mov", "webm")
         if (job.autoCompress && isVideoCandidate) {
-            val presetEnum = try {
-                CompressPresetId.valueOf(job.compressPresetId)
-            } catch (_: Exception) {
-                CompressPresetId.HEVC_1080_BALANCED
-            }
-            val compressCfg = SmartCompressConfig.fromPreset(presetEnum)
+            val compressCfg = SmartCompressConfig.fromJson(job.compressConfigJson, job.compressPresetId)
             val compExt = compressCfg.effectiveContainer()
             val compOut = File(wsDir, "${safeName}_compressed.$compExt")
             val origBytes = stagedFinal.length()

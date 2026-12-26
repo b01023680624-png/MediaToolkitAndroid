@@ -85,7 +85,7 @@ data class DownloaderUiState(
     val muxFormat: String = "mp4",
     val autoMux: Boolean = true,
     val autoCompress: Boolean = false,
-    val compressPresetId: CompressPresetId = CompressPresetId.HEVC_1080_BALANCED,
+    val autoCompressConfig: SmartCompressConfig = SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_HQ),
     val keysText: String = "",
     val headersText: String = "",
     val threadCount: Int = 8,
@@ -120,8 +120,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DownloaderUiState(
             muxFormat = prefs.getString("mux_format", "mp4") ?: "mp4",
             autoCompress = repo.autoCompressDefault,
-            compressPresetId = runCatching { CompressPresetId.valueOf(repo.defaultCompressPresetId) }
-                .getOrDefault(CompressPresetId.HEVC_1080_BALANCED),
+            autoCompressConfig = repo.getDefaultCompressConfig(),
             threadCount = prefs.getInt("thread_count", 8).coerceIn(1, 16),
             retryCount = prefs.getInt("retry_count", 3).coerceIn(0, 15),
             darkTheme = prefs.getBoolean("dark_theme", true),
@@ -473,7 +472,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedSubtitles = selSubs,
             autoStart = autoStart,
             autoCompress = state.autoCompress,
-            compressPresetId = state.compressPresetId.name
+            compressPresetId = state.autoCompressConfig.presetId.name,
+            compressConfigJson = state.autoCompressConfig.toJson()
         )
         _ui.value = state.copy(
             pendingDuplicateConfirm = null,
@@ -490,10 +490,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = _ui.value.copy(autoCompress = enabled)
     }
 
-    fun updateDefaultCompressPreset(preset: CompressPresetId) {
-        val safe = if (preset == CompressPresetId.CUSTOM) CompressPresetId.HEVC_1080_BALANCED else preset
-        repo.defaultCompressPresetId = safe.name
-        _ui.value = _ui.value.copy(compressPresetId = safe)
+    fun updateAutoCompressConfig(config: SmartCompressConfig) {
+        repo.saveDefaultCompressConfig(config)
+        _ui.value = _ui.value.copy(autoCompressConfig = config)
     }
 
     fun dismissDuplicateConfirm() {
@@ -583,7 +582,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         selectedSubtitles = selSubs,
                         autoStart = autoStart,
                         autoCompress = defaultState.autoCompress,
-                        compressPresetId = defaultState.compressPresetId.name
+                        compressPresetId = defaultState.autoCompressConfig.presetId.name,
+                        compressConfigJson = defaultState.autoCompressConfig.toJson()
                     )
                     added++
                 } catch (_: Exception) {

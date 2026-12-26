@@ -1,42 +1,80 @@
 package com.mediatoolkit.android.core
 
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-enum class CompressPresetId(val label: String, val subtitle: String) {
+enum class CompressPresetCategory(val title: String) {
+    FAST_HARDWARE("Fast — Phone Hardware (~8× Speed)"),
+    MAX_QUALITY("Max Quality — Software CPU (Sharpest per MB)"),
+    COMPACT_COMPAT("Compact Size & Compatibility"),
+    CUSTOM("Custom Settings")
+}
+
+enum class CompressPresetId(
+    val category: CompressPresetCategory,
+    val label: String,
+    val speedBadge: String,
+    val savingsBadge: String,
+    val subtitle: String
+) {
     HW_HEVC_HQ(
-        "Hardware HEVC HQ (Sharp)",
-        "Fast HW (~8x, ~2.3 Mbps VBR, BT.709 color lock, tries 10-bit + B-frames, ~54% smaller)"
+        category = CompressPresetCategory.FAST_HARDWARE,
+        label = "HW HEVC HQ",
+        speedBadge = "~8× Fast (HW)",
+        savingsBadge = "~50–56% smaller",
+        subtitle = "Best everyday choice: ~2.35 Mbps VBR, 10-bit/B-frames, BT.709 color lock, keeps all audio & subs."
     ),
     HW_HEVC_FAST(
-        "Hardware HEVC (Compact)",
-        "Fast HW (~8x, ~1.6 Mbps VBR, BT.709 color lock, ~65% smaller, keeps all audio & subs)"
-    ),
-    HEVC_10BIT_CINEMA(
-        "x265 10-Bit Cinema Sharp",
-        "Max sharpness/MB (CRF 22, no-SAO, deblock -1,-1, AQ3, 10-bit + BT.709 lock, ~58–65% smaller)"
+        category = CompressPresetCategory.FAST_HARDWARE,
+        label = "HW HEVC Compact",
+        speedBadge = "~8× Fast (HW)",
+        savingsBadge = "~62–68% smaller",
+        subtitle = "Smaller fast hardware encode (~1.6 Mbps VBR, BT.709 color lock, keeps all audio & subs)."
     ),
     HW_AV1_FAST(
-        "Hardware AV1 (Fast)",
-        "Next-gen HW AV1 (~70% smaller at HW speed, BT.709 lock, auto-fallback to HW HEVC / x265)"
+        category = CompressPresetCategory.FAST_HARDWARE,
+        label = "HW AV1",
+        speedBadge = "Fast (HW AV1)",
+        savingsBadge = "~68–75% smaller",
+        subtitle = "Next-gen hardware AV1 with BT.709 color lock (auto-falls back to HW HEVC / x265 if unsupported)."
+    ),
+    HEVC_10BIT_CINEMA(
+        category = CompressPresetCategory.MAX_QUALITY,
+        label = "x265 10-Bit Cinema",
+        speedBadge = "Slow (CPU)",
+        savingsBadge = "~58–65% smaller",
+        subtitle = "Maximum sharpness: CRF 22, 10-bit Main10, no-SAO, deblock -1,-1, AQ3, BT.709 lock."
     ),
     HEVC_1080_BALANCED(
-        "x265 1080p Balanced",
-        "Software x265 compact (CRF 25, BT.709 lock, ~65–72% smaller, keeps all audio & subs)"
+        category = CompressPresetCategory.MAX_QUALITY,
+        label = "x265 1080p Balanced",
+        speedBadge = "Slow (CPU)",
+        savingsBadge = "~65–72% smaller",
+        subtitle = "High-efficiency 1080p software x265 (CRF 25, 10-bit, BT.709 lock, keeps all audio & subs)."
     ),
     HEVC_720_COMPACT(
-        "HEVC 720p Compact",
-        "Max phone storage savings (~78–84% smaller, sharp on mobile, BT.709 lock)"
+        category = CompressPresetCategory.COMPACT_COMPAT,
+        label = "720p Compact",
+        speedBadge = "Medium (CPU)",
+        savingsBadge = "~78–84% smaller",
+        subtitle = "Downscales to 720p HEVC for maximum phone storage savings (BT.709 lock, keeps all audio & subs)."
     ),
     H264_COMPAT(
-        "H.264 Universal",
-        "Works on every older TV/device (~45–55% smaller, CRF 22, BT.709 lock)"
+        category = CompressPresetCategory.COMPACT_COMPAT,
+        label = "H.264 Universal",
+        speedBadge = "Medium (CPU)",
+        savingsBadge = "~45–55% smaller",
+        subtitle = "MP4 H.264 (CRF 22, BT.709 lock) for maximum compatibility with older TVs and players."
     ),
     CUSTOM(
-        "Custom",
-        "Choose codec, CRF or Target Size (MB), 10-bit/Cinema Sharp, resolution, audio & container"
+        category = CompressPresetCategory.CUSTOM,
+        label = "Custom",
+        speedBadge = "Custom",
+        savingsBadge = "Custom",
+        subtitle = "Fine-tune codec, Quality (CRF) or Target Size (MB), resolution, speed, audio, 10-bit & container."
     )
 }
 
@@ -73,7 +111,9 @@ data class SmartCompressConfig(
     }
 
     fun summary(): String {
-        if (presetId != CompressPresetId.CUSTOM) return presetId.label
+        if (presetId != CompressPresetId.CUSTOM) {
+            return "${presetId.label} (${presetId.savingsBadge})"
+        }
         val mode = if (targetSizeMb > 0) "Target ${targetSizeMb} MB" else "CRF $crf"
         val res = if (maxHeight > 0) "${maxHeight}p" else "Original"
         val codecShort = when (codec) {
@@ -82,16 +122,64 @@ data class SmartCompressConfig(
             VideoCodecChoice.HW_AV1 -> "HW AV1"
             VideoCodecChoice.H264_X264 -> "H.264"
         }
-        return "$codecShort • $mode • $res • ${effectiveContainer().uppercase()}"
+        return "Custom: $codecShort • $mode • $res • ${effectiveContainer().uppercase()}"
+    }
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("presetId", presetId.name)
+        o.put("codec", codec.name)
+        o.put("crf", crf)
+        o.put("targetSizeMb", targetSizeMb)
+        o.put("speedPreset", speedPreset)
+        o.put("maxHeight", maxHeight)
+        o.put("container", container)
+        o.put("audioChoice", audioChoice.name)
+        o.put("keepAllStreams", keepAllStreams)
+        o.put("prefer10Bit", prefer10Bit)
+        o.put("cinemaSharpTuning", cinemaSharpTuning)
+        return o.toString()
     }
 
     companion object {
+        fun fromJson(raw: String?, fallbackPresetId: String = CompressPresetId.HW_HEVC_HQ.name): SmartCompressConfig {
+            val fallbackPreset = runCatching { CompressPresetId.valueOf(fallbackPresetId) }
+                .getOrDefault(CompressPresetId.HW_HEVC_HQ)
+            if (raw.isNullOrBlank()) return fromPreset(fallbackPreset)
+            return try {
+                val o = JSONObject(raw)
+                val preset = runCatching {
+                    CompressPresetId.valueOf(o.optString("presetId", fallbackPreset.name))
+                }.getOrDefault(fallbackPreset)
+                if (preset != CompressPresetId.CUSTOM) {
+                    return fromPreset(preset)
+                }
+                SmartCompressConfig(
+                    presetId = CompressPresetId.CUSTOM,
+                    codec = runCatching { VideoCodecChoice.valueOf(o.optString("codec", VideoCodecChoice.HW_HEVC.name)) }
+                        .getOrDefault(VideoCodecChoice.HW_HEVC),
+                    crf = o.optInt("crf", 22).coerceIn(16, 35),
+                    targetSizeMb = o.optInt("targetSizeMb", 0).coerceIn(0, 50000),
+                    speedPreset = o.optString("speedPreset", "fast").ifBlank { "fast" },
+                    maxHeight = o.optInt("maxHeight", 0),
+                    container = o.optString("container", "mkv").ifBlank { "mkv" },
+                    audioChoice = runCatching { AudioEncodeChoice.valueOf(o.optString("audioChoice", AudioEncodeChoice.COPY.name)) }
+                        .getOrDefault(AudioEncodeChoice.COPY),
+                    keepAllStreams = o.optBoolean("keepAllStreams", true),
+                    prefer10Bit = o.optBoolean("prefer10Bit", true),
+                    cinemaSharpTuning = o.optBoolean("cinemaSharpTuning", true)
+                )
+            } catch (_: Exception) {
+                fromPreset(fallbackPreset)
+            }
+        }
+
         fun fromPreset(preset: CompressPresetId, deleteOriginal: Boolean = false): SmartCompressConfig =
             when (preset) {
                 CompressPresetId.HW_HEVC_HQ -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HW_HEVC,
-                    crf = 22, // maps to ~2350 kbps VBR for 1080p
+                    crf = 22,
                     targetSizeMb = 0,
                     speedPreset = "fast",
                     maxHeight = 0,
@@ -105,7 +193,7 @@ data class SmartCompressConfig(
                 CompressPresetId.HW_HEVC_FAST -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HW_HEVC,
-                    crf = 26, // maps to ~1600 kbps VBR for 1080p
+                    crf = 26,
                     targetSizeMb = 0,
                     speedPreset = "veryfast",
                     maxHeight = 0,

@@ -85,12 +85,28 @@ class DownloadRepository private constructor(private val appContext: Context) {
 
     @Volatile
     var defaultCompressPresetId: String =
-        prefs.getString("default_compress_preset", CompressPresetId.HEVC_1080_BALANCED.name)
-            ?: CompressPresetId.HEVC_1080_BALANCED.name
+        prefs.getString("default_compress_preset", CompressPresetId.HW_HEVC_HQ.name)
+            ?: CompressPresetId.HW_HEVC_HQ.name
         set(value) {
             field = value
             prefs.edit().putString("default_compress_preset", value).apply()
         }
+
+    @Volatile
+    var defaultCompressConfigJson: String =
+        prefs.getString("default_compress_config_json", "").orEmpty()
+        set(value) {
+            field = value
+            prefs.edit().putString("default_compress_config_json", value).apply()
+        }
+
+    fun getDefaultCompressConfig(): SmartCompressConfig =
+        SmartCompressConfig.fromJson(defaultCompressConfigJson, defaultCompressPresetId)
+
+    fun saveDefaultCompressConfig(cfg: SmartCompressConfig) {
+        defaultCompressPresetId = cfg.presetId.name
+        defaultCompressConfigJson = cfg.toJson()
+    }
 
     @Volatile
     private var toolEncodeRunning: Boolean = false
@@ -402,7 +418,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
         selectedSubtitles: List<StreamTrack>,
         autoStart: Boolean = true,
         autoCompress: Boolean = false,
-        compressPresetId: String = defaultCompressPresetId
+        compressPresetId: String = defaultCompressPresetId,
+        compressConfigJson: String = defaultCompressConfigJson
     ): DownloadJobState {
         val jobId = UUID.randomUUID().toString().take(8)
         val tracks = buildTrackTasks(sourceUrl, selectedVideo, selectedAudios, selectedSubtitles)
@@ -428,6 +445,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
             autoMux = autoMux,
             autoCompress = autoCompress,
             compressPresetId = compressPresetId,
+            compressConfigJson = compressConfigJson,
             threadCount = threadCount.coerceIn(1, 16),
             retryCount = retryCount.coerceIn(0, 15),
             tracks = tracks,
@@ -871,6 +889,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 obj.put("autoMux", job.autoMux)
                 obj.put("autoCompress", job.autoCompress)
                 obj.put("compressPresetId", job.compressPresetId)
+                obj.put("compressConfigJson", job.compressConfigJson)
                 obj.put("threadCount", job.threadCount)
                 obj.put("retryCount", job.retryCount)
                 val persistedStatus = if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
@@ -951,7 +970,8 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     muxFormat = o.optString("muxFormat", "mp4"),
                     autoMux = o.optBoolean("autoMux", true),
                     autoCompress = o.optBoolean("autoCompress", false),
-                    compressPresetId = o.optString("compressPresetId", CompressPresetId.HEVC_1080_BALANCED.name),
+                    compressPresetId = o.optString("compressPresetId", CompressPresetId.HW_HEVC_HQ.name),
+                    compressConfigJson = o.optString("compressConfigJson", ""),
                     threadCount = o.optInt("threadCount", 8),
                     retryCount = o.optInt("retryCount", 3),
                     tracks = tracks,

@@ -106,13 +106,12 @@ jobs:
 
           Standalone Android APK (**arm64-v8a**, Android 8.0+) with bundled **FFmpeg 9.1** and **mp4decrypt (Bento4)** — tap to install, no Termux required!
 
-          ### What's New in v1.3.2 (Color Accuracy & Cinema Sharpness Fixes)
-          - **Fix A — Exact Color & Brightness Lock (All Presets):** Automatically reads the source video's color primaries, transfer curve, color space, and TV/PC range (e.g., `bt709` / `tv`) and writes explicit color VUI tags into both container and bitstream — fixing the dimmer / flatter color look on Android & AMOLED displays.
-          - **Fix B — New `Hardware HEVC HQ (Sharp)` Preset (Default):** Fast ~8x hardware `hevc_mediacodec` tuned to ~2.35 Mbps VBR + 5s GOP + BT.709 color lock, automatically negotiating **10-bit Main10 (`p010le`) & B-frames (`-bf 2`)** with seamless 8-bit fallback if unsupported — ~54% smaller while staying bright & razor sharp!
-          - **Fix C — New `x265 10-Bit Cinema Sharp` Preset:** Software `libx265` **10-bit (`yuv420p10le`)** at CRF 22 with **`no-sao=1:deblock=-1,-1:aq-mode=3:psy-rd=2.0`** + explicit BT.709 VUI tags (auto-fallback to 8-bit if needed) — disables HEVC's edge-blurring SAO filter for maximum sharpness at ~58–65% smaller size.
-          - **Custom Mode Toggles:** Added `Prefer 10-bit (Main10)` and `Cinema Sharp tuning` checkboxes.
+          ### What's New in v1.3.3 (Cleaner Compression Options & Configurable Auto-Compress)
+          - **Sorted, Categorized Compression Picker:** Presets are now cleanly grouped into **Fast — Phone Hardware (~8× Speed)**, **Max Quality — Software CPU**, **Compact Size & Compatibility**, and **Custom Settings**, with instant **Speed**, **Estimated Savings**, and **BT.709 Color Lock** badges.
+          - **Cleaner Custom Mode:** Organized into 3 clear sections (`1. Video Encoder & Quality`, `2. Resolution & CPU Speed`, `3. Audio, Container & Subtitles`), hiding irrelevant CPU speed chips when Hardware encoding is selected.
+          - **Select Compression Options Right on the Download Tab:** Turning on **Auto-Compress After Download** now shows 1-tap quick preset chips plus an **All / Custom...** button to pick any preset or full Custom settings (Codec, CRF / Target Size MB, 10-bit, Cinema Sharp, Resolution, Audio, Container) directly before downloading!
 
-          > **Updating from `v1.1.0+`?** Tap **Update** inside MediaToolkit to install `v1.3.2` directly in place!
+          > **Updating from `v1.1.0+`?** Tap **Update** inside MediaToolkit to install `v1.3.3` directly in place!
 
           **Commit:** `__SHA__`
           EOF
