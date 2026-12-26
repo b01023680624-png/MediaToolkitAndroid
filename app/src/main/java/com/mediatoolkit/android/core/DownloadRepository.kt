@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,6 +27,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class DownloadRepository private constructor(private val appContext: Context) {
 
@@ -46,6 +48,11 @@ class DownloadRepository private constructor(private val appContext: Context) {
     private val stopFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val networkPauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val jobGenerations = ConcurrentHashMap<String, Long>()
+    private val generationSeq = AtomicLong(0L)
+    private val lastNotifUpdateMs = AtomicLong(0L)
+    private val persistLock = Any()
+    private val persistQueued = AtomicBoolean(false)
 
     @Volatile
     var autoReconnectEnabled: Boolean = prefs.getBoolean("auto_reconnect", true)
@@ -193,8 +200,21 @@ class DownloadRepository private constructor(private val appContext: Context) {
             pauseFlags[job.jobId]?.set(true)
             stopFlags[job.jobId]?.set(true)
             activeCoroutines[job.jobId]?.cancel()
+            scope.launch(Dispatchers.IO) { engine.cancelActiveCalls(job.jobId) }
+            updateJob(job.jobId) { existing ->
+                existing.copy(
+                    status = JobStatus.PAUSED,
+                    activePhase = "",
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    pausedByNetworkLoss = true,
+                    detail = if (wifiOnlyMode) "Paused (waiting for Wi-Fi — will auto-resume)"
+                    else "Paused (no internet — will auto-resume when back online)"
+                )
+            }
             appendLog(job.jobId, reasonLog)
         }
+        if (running.isNotEmpty()) savePersistedJobsAsync()
     }
 
     private fun resumeNetworkPausedJobs(reasonLog: String) {
@@ -455,9 +475,9 @@ class DownloadRepository private constructor(private val appContext: Context) {
             createdAt = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         )
 
-        _jobs.value = listOf(job) + _jobs.value
-        history.recordJob(job)
-        savePersistedJobs()
+        _jobs.update { listOf(job) + it }
+        scope.launch(Dispatchers.IO) { history.recordJob(job) }
+        savePersistedJobsAsync()
         if (autoStart) {
             scheduleNext()
         }
@@ -618,11 +638,23 @@ class DownloadRepository private constructor(private val appContext: Context) {
         networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(true)
         stopFlags[jobId]?.set(true)
-        activeCoroutines[jobId]?.cancel()
+        activeCoroutines.remove(jobId)?.cancel()
+        scope.launch(Dispatchers.IO) { engine.cancelActiveCalls(jobId) }
         updateJob(jobId) {
-            if (it.status == JobStatus.QUEUED) {
-                it.copy(status = JobStatus.PAUSED, pausedByNetworkLoss = false, detail = "Paused — tap Resume to continue")
+            if (it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED) {
+                it.copy(
+                    status = JobStatus.PAUSED,
+                    activePhase = "",
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    pausedByNetworkLoss = false,
+                    detail = "Paused at ${it.progress.toInt()}% — tap Resume to continue"
+                )
             } else it
+        }
+        savePersistedJobsAsync()
+        if (activeCoroutines.isEmpty() && !toolEncodeRunning) {
+            DownloadForegroundService.stopService(appContext)
         }
     }
 
@@ -630,16 +662,22 @@ class DownloadRepository private constructor(private val appContext: Context) {
         updateJob(jobId) { job ->
             if (job.status !in listOf(JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)) return@updateJob job
             val resetTracks = job.tracks.map { t ->
-                if (t.hasValidSavedFile()) t.copy(status = TrackStatus.COMPLETED, progress = 100f)
-                else t.copy(status = TrackStatus.PENDING, error = "")
+                if (t.status == TrackStatus.COMPLETED && t.savedFile.isNotBlank()) {
+                    t.copy(status = TrackStatus.COMPLETED, progress = 100f)
+                } else {
+                    t.copy(status = TrackStatus.PENDING, error = "")
+                }
             }
             job.copy(
                 tracks = resetTracks,
                 status = JobStatus.QUEUED,
+                speedBytesPerSec = 0L,
+                etaSeconds = 0L,
                 pausedByNetworkLoss = false,
                 detail = "Resuming (keeping saved tracks & segments)..."
             )
         }
+        savePersistedJobsAsync()
         scheduleNext()
     }
 
@@ -647,21 +685,38 @@ class DownloadRepository private constructor(private val appContext: Context) {
         networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(false)
         stopFlags[jobId]?.set(true)
-        activeCoroutines[jobId]?.cancel()
+        activeCoroutines.remove(jobId)?.cancel()
+        scope.launch(Dispatchers.IO) { engine.cancelActiveCalls(jobId) }
         updateJob(jobId) {
-            if (it.status == JobStatus.QUEUED || it.status == JobStatus.PAUSED) {
-                it.copy(status = JobStatus.CANCELED, activePhase = "", pausedByNetworkLoss = false, detail = "Canceled by user")
+            if (it.status in listOf(JobStatus.RUNNING, JobStatus.QUEUED, JobStatus.PAUSED)) {
+                it.copy(
+                    status = JobStatus.CANCELED,
+                    activePhase = "",
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    pausedByNetworkLoss = false,
+                    detail = "Canceled by user"
+                )
             } else it
+        }
+        savePersistedJobsAsync()
+        if (activeCoroutines.isEmpty() && !toolEncodeRunning) {
+            DownloadForegroundService.stopService(appContext)
         }
     }
 
     fun remove(jobId: String, deleteWorkspace: Boolean = true) {
         if (activeCoroutines.containsKey(jobId)) return
+        _jobs.update { list -> list.filterNot { it.jobId == jobId } }
         if (deleteWorkspace) {
-            engine.workspaceDir(jobId).deleteRecursively()
+            scope.launch(Dispatchers.IO) {
+                try {
+                    engine.workspaceDir(jobId).deleteRecursively()
+                } catch (_: Exception) {
+                }
+            }
         }
-        _jobs.value = _jobs.value.filterNot { it.jobId == jobId }
-        savePersistedJobs()
+        savePersistedJobsAsync()
     }
 
     fun pauseAll() {
@@ -675,54 +730,74 @@ class DownloadRepository private constructor(private val appContext: Context) {
 
     fun resumeAll() {
         val paused = _jobs.value.filter { it.status == JobStatus.PAUSED }
-        for (j in paused) {
-            updateJob(j.jobId) { job ->
-                val resetTracks = job.tracks.map { t ->
-                    if (t.hasValidSavedFile()) t.copy(status = TrackStatus.COMPLETED, progress = 100f)
-                    else t.copy(status = TrackStatus.PENDING, error = "")
+        if (paused.isEmpty()) return
+        val pausedIds = paused.map { it.jobId }.toSet()
+        _jobs.update { list ->
+            list.map { job ->
+                if (job.jobId !in pausedIds) job else {
+                    val resetTracks = job.tracks.map { t ->
+                        if (t.status == TrackStatus.COMPLETED && t.savedFile.isNotBlank()) {
+                            t.copy(status = TrackStatus.COMPLETED, progress = 100f)
+                        } else {
+                            t.copy(status = TrackStatus.PENDING, error = "")
+                        }
+                    }
+                    job.copy(
+                        tracks = resetTracks,
+                        status = JobStatus.QUEUED,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = 0L,
+                        pausedByNetworkLoss = false,
+                        detail = "Queued for resume..."
+                    )
                 }
-                job.copy(
-                    tracks = resetTracks,
-                    status = JobStatus.QUEUED,
-                    pausedByNetworkLoss = false,
-                    detail = "Queued for resume..."
-                )
             }
         }
-        savePersistedJobs()
+        savePersistedJobsAsync()
         scheduleNext()
     }
 
     fun retryAllFailed() {
         val failed = _jobs.value.filter { it.status == JobStatus.FAILED || it.status == JobStatus.CANCELED }
-        for (j in failed) {
-            updateJob(j.jobId) { job ->
-                val resetTracks = job.tracks.map { t ->
-                    if (t.hasValidSavedFile()) t.copy(status = TrackStatus.COMPLETED, progress = 100f)
-                    else t.copy(status = TrackStatus.PENDING, error = "")
+        if (failed.isEmpty()) return
+        val failedIds = failed.map { it.jobId }.toSet()
+        _jobs.update { list ->
+            list.map { job ->
+                if (job.jobId !in failedIds) job else {
+                    val resetTracks = job.tracks.map { t ->
+                        if (t.status == TrackStatus.COMPLETED && t.savedFile.isNotBlank()) {
+                            t.copy(status = TrackStatus.COMPLETED, progress = 100f)
+                        } else {
+                            t.copy(status = TrackStatus.PENDING, error = "")
+                        }
+                    }
+                    job.copy(
+                        tracks = resetTracks,
+                        status = JobStatus.QUEUED,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = 0L,
+                        pausedByNetworkLoss = false,
+                        detail = "Retrying (keeping saved tracks & segments)..."
+                    )
                 }
-                job.copy(
-                    tracks = resetTracks,
-                    status = JobStatus.QUEUED,
-                    pausedByNetworkLoss = false,
-                    detail = "Retrying (keeping saved tracks & segments)..."
-                )
             }
         }
-        savePersistedJobs()
+        savePersistedJobsAsync()
         scheduleNext()
     }
 
     fun moveJob(jobId: String, delta: Int) {
-        val list = _jobs.value.toMutableList()
-        val idx = list.indexOfFirst { it.jobId == jobId }
-        if (idx < 0) return
-        val target = (idx + delta).coerceIn(0, list.lastIndex)
-        if (target == idx) return
-        val item = list.removeAt(idx)
-        list.add(target, item)
-        _jobs.value = list
-        savePersistedJobs()
+        _jobs.update { current ->
+            val list = current.toMutableList()
+            val idx = list.indexOfFirst { it.jobId == jobId }
+            if (idx < 0) return@update current
+            val target = (idx + delta).coerceIn(0, list.lastIndex)
+            if (target == idx) return@update current
+            val item = list.removeAt(idx)
+            list.add(target, item)
+            list
+        }
+        savePersistedJobsAsync()
     }
 
     fun scheduleNext() {
@@ -763,8 +838,16 @@ class DownloadRepository private constructor(private val appContext: Context) {
         }
     }
 
-    private fun updateAggregateNotification(updated: DownloadJobState) {
+    private fun updateAggregateNotification(updated: DownloadJobState, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val prev = lastNotifUpdateMs.get()
+        if (!force && (now - prev < 1200L || !lastNotifUpdateMs.compareAndSet(prev, now))) {
+            return
+        }
+        if (force) lastNotifUpdateMs.set(now)
+
         val running = _jobs.value.filter { it.status == JobStatus.RUNNING }
+        if (running.isEmpty()) return
         if (running.size > 1) {
             val avgPct = running.map { it.progress }.average().toInt().coerceIn(0, 100)
             val totalSpeed = running.sumOf { it.speedBytesPerSec }
@@ -791,19 +874,30 @@ class DownloadRepository private constructor(private val appContext: Context) {
 
     private fun launchJob(jobId: String) {
         val current = _jobs.value.find { it.jobId == jobId } ?: return
+        val gen = generationSeq.incrementAndGet()
         val stopFlag = AtomicBoolean(false)
         val pauseFlag = AtomicBoolean(false)
         val netPauseFlag = AtomicBoolean(false)
+        jobGenerations[jobId] = gen
         stopFlags[jobId] = stopFlag
         pauseFlags[jobId] = pauseFlag
         networkPauseFlags[jobId] = netPauseFlag
+
+        // Flip immediately to RUNNING so UI feels instant on Resume / Start
+        updateJob(jobId) { existing ->
+            if (existing.status == JobStatus.QUEUED) {
+                existing.copy(status = JobStatus.RUNNING, detail = "Starting...")
+            } else existing
+        }
 
         val coroutine = scope.launch {
             try {
                 val result = engine.runJob(
                     initialJob = current,
-                    isStopped = { stopFlag.get() },
+                    isStopped = { stopFlag.get() || jobGenerations[jobId] != gen },
                     onStateUpdate = { updated ->
+                        // Never allow stale updates from a paused/canceled run to overwrite UI state!
+                        if (stopFlag.get() || jobGenerations[jobId] != gen) return@runJob
                         updateJob(jobId) { existing ->
                             updated.copy(logs = existing.logs)
                         }
@@ -813,6 +907,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         appendLog(jobId, line)
                     }
                 )
+                if (stopFlag.get() || jobGenerations[jobId] != gen) return@launch
                 updateJob(jobId) { existing -> result.copy(logs = existing.logs) }
                 history.recordJob(result)
                 if (result.status == JobStatus.COMPLETED) {
@@ -825,6 +920,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     )
                 }
             } catch (_: CancellationException) {
+                if (jobGenerations[jobId] != gen) return@launch
                 val paused = pauseFlag.get()
                 val byNet = netPauseFlag.get()
                 updateJob(jobId) { existing ->
@@ -845,11 +941,13 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 _jobs.value.find { it.jobId == jobId }?.let { history.recordJob(it) }
                 appendLog(jobId, if (paused) "--- Paused (saved segments kept) ---" else "--- Canceled ---")
             } finally {
-                activeCoroutines.remove(jobId)
-                stopFlags.remove(jobId)
-                pauseFlags.remove(jobId)
-                networkPauseFlags.remove(jobId)
-                savePersistedJobs()
+                if (jobGenerations[jobId] == gen) {
+                    activeCoroutines.remove(jobId)
+                    stopFlags.remove(jobId)
+                    pauseFlags.remove(jobId)
+                    networkPauseFlags.remove(jobId)
+                }
+                savePersistedJobsAsync()
                 val nextQueued = _jobs.value.any { it.status == JobStatus.QUEUED }
                 if (nextQueued) {
                     scheduleNext()
@@ -863,7 +961,9 @@ class DownloadRepository private constructor(private val appContext: Context) {
     }
 
     private fun updateJob(jobId: String, transform: (DownloadJobState) -> DownloadJobState) {
-        _jobs.value = _jobs.value.map { if (it.jobId == jobId) transform(it) else it }
+        _jobs.update { list ->
+            list.map { if (it.jobId == jobId) transform(it) else it }
+        }
     }
 
     private fun appendLog(jobId: String, line: String) {
@@ -874,60 +974,76 @@ class DownloadRepository private constructor(private val appContext: Context) {
         }
     }
 
+    private fun savePersistedJobsAsync() {
+        if (!persistQueued.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                // Small coalesce delay so rapid clicks/transitions write once off the Main thread
+                kotlinx.coroutines.delay(120L)
+            } catch (_: Exception) {
+            } finally {
+                persistQueued.set(false)
+            }
+            savePersistedJobs()
+        }
+    }
+
     private fun savePersistedJobs() {
-        try {
-            val arr = JSONArray()
-            for (job in _jobs.value.take(50)) {
-                val obj = JSONObject()
-                obj.put("jobId", job.jobId)
-                obj.put("title", job.title)
-                obj.put("sourceUrl", job.sourceUrl)
-                obj.put("headers", JSONArray(job.headers))
-                obj.put("keys", JSONArray(job.keys))
-                obj.put("saveName", job.saveName)
-                obj.put("muxFormat", job.muxFormat)
-                obj.put("autoMux", job.autoMux)
-                obj.put("autoCompress", job.autoCompress)
-                obj.put("compressPresetId", job.compressPresetId)
-                obj.put("compressConfigJson", job.compressConfigJson)
-                obj.put("threadCount", job.threadCount)
-                obj.put("retryCount", job.retryCount)
-                val persistedStatus = if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
-                    JobStatus.PAUSED.name
-                } else job.status.name
-                obj.put("status", persistedStatus)
-                obj.put("progress", job.progress.toDouble())
-                obj.put("detail", job.detail)
-                obj.put("downloadedBytes", job.downloadedBytes)
-                obj.put("hasProbedStreams", job.hasProbedStreams)
-                obj.put("outputPath", job.outputPath)
-                obj.put("outputUri", job.outputUri)
-                obj.put("createdAt", job.createdAt)
-                val tArr = JSONArray()
-                for (t in job.tracks) {
-                    val to = JSONObject()
-                    to.put("trackId", t.trackId)
-                    to.put("kind", t.kind.name)
-                    to.put("label", t.label)
-                    to.put("language", t.language)
-                    to.put("mediaUrl", t.mediaUrl)
-                    to.put("extension", t.extension)
-                    to.put("matchKey", t.matchKey)
-                    to.put("status", if (t.hasValidSavedFile()) TrackStatus.COMPLETED.name else TrackStatus.PENDING.name)
-                    to.put("progress", if (t.hasValidSavedFile()) 100.0 else t.progress.toDouble())
-                    to.put("savedFile", t.savedFile)
-                    tArr.put(to)
+        synchronized(persistLock) {
+            try {
+                val arr = JSONArray()
+                for (job in _jobs.value.take(50)) {
+                    val obj = JSONObject()
+                    obj.put("jobId", job.jobId)
+                    obj.put("title", job.title)
+                    obj.put("sourceUrl", job.sourceUrl)
+                    obj.put("headers", JSONArray(job.headers))
+                    obj.put("keys", JSONArray(job.keys))
+                    obj.put("saveName", job.saveName)
+                    obj.put("muxFormat", job.muxFormat)
+                    obj.put("autoMux", job.autoMux)
+                    obj.put("autoCompress", job.autoCompress)
+                    obj.put("compressPresetId", job.compressPresetId)
+                    obj.put("compressConfigJson", job.compressConfigJson)
+                    obj.put("threadCount", job.threadCount)
+                    obj.put("retryCount", job.retryCount)
+                    val persistedStatus = if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
+                        JobStatus.PAUSED.name
+                    } else job.status.name
+                    obj.put("status", persistedStatus)
+                    obj.put("progress", job.progress.toDouble())
+                    obj.put("detail", job.detail)
+                    obj.put("downloadedBytes", job.downloadedBytes)
+                    obj.put("hasProbedStreams", job.hasProbedStreams)
+                    obj.put("outputPath", job.outputPath)
+                    obj.put("outputUri", job.outputUri)
+                    obj.put("createdAt", job.createdAt)
+                    val tArr = JSONArray()
+                    for (t in job.tracks) {
+                        val to = JSONObject()
+                        to.put("trackId", t.trackId)
+                        to.put("kind", t.kind.name)
+                        to.put("label", t.label)
+                        to.put("language", t.language)
+                        to.put("mediaUrl", t.mediaUrl)
+                        to.put("extension", t.extension)
+                        to.put("matchKey", t.matchKey)
+                        to.put("status", if (t.hasValidSavedFile()) TrackStatus.COMPLETED.name else TrackStatus.PENDING.name)
+                        to.put("progress", if (t.hasValidSavedFile()) 100.0 else t.progress.toDouble())
+                        to.put("savedFile", t.savedFile)
+                        tArr.put(to)
+                    }
+                    obj.put("tracks", tArr)
+                    arr.put(obj)
                 }
-                obj.put("tracks", tArr)
-                arr.put(obj)
+                val tmp = File(stateFile.parentFile, "${stateFile.name}.tmp")
+                tmp.writeText(arr.toString(2))
+                if (!tmp.renameTo(stateFile)) {
+                    tmp.copyTo(stateFile, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (_: Exception) {
             }
-            val tmp = File(stateFile.parentFile, "${stateFile.name}.tmp")
-            tmp.writeText(arr.toString(2))
-            if (!tmp.renameTo(stateFile)) {
-                tmp.copyTo(stateFile, overwrite = true)
-                tmp.delete()
-            }
-        } catch (_: Exception) {
         }
     }
 

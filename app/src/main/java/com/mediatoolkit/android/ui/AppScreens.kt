@@ -1012,190 +1012,215 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(jobs, key = { it.jobId }) { job ->
-                var showLogs by remember(job.jobId) { mutableStateOf(false) }
+                QueueJobCard(
+                    job = job,
+                    onMoveUp = { viewModel.repo.moveJob(job.jobId, -1) },
+                    onMoveDown = { viewModel.repo.moveJob(job.jobId, 1) },
+                    onPause = {
+                        if (job.isCriticalPhase) criticalPrompt = job to "pause"
+                        else viewModel.repo.pause(job.jobId)
+                    },
+                    onCancel = {
+                        if (job.isCriticalPhase) criticalPrompt = job to "cancel"
+                        else viewModel.repo.cancel(job.jobId)
+                    },
+                    onResume = { viewModel.repo.resume(job.jobId) },
+                    onEditTracks = { editTracksJob = job },
+                    onUpdateLink = { updateLinkJob = job },
+                    onRemove = { removePromptJob = job },
+                    onRemoveCompleted = { viewModel.repo.remove(job.jobId, deleteWorkspace = true) },
+                    onSendLog = { viewModel.openSendJobLog(job) }
+                )
+            }
+        }
+    }
+}
 
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                job.title,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (job.status == JobStatus.QUEUED || job.status == JobStatus.PAUSED) {
-                                IconButton(
-                                    onClick = { viewModel.repo.moveJob(job.jobId, -1) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", modifier = Modifier.size(18.dp))
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QueueJobCard(
+    job: DownloadJobState,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onPause: () -> Unit,
+    onCancel: () -> Unit,
+    onResume: () -> Unit,
+    onEditTracks: () -> Unit,
+    onUpdateLink: () -> Unit,
+    onRemove: () -> Unit,
+    onRemoveCompleted: () -> Unit,
+    onSendLog: () -> Unit
+) {
+    val context = LocalContext.current
+    var showLogs by remember(job.jobId) { mutableStateOf(false) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    job.title,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                if (job.status == JobStatus.QUEUED || job.status == JobStatus.PAUSED) {
+                    IconButton(onClick = onMoveUp, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onMoveDown, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move Down", modifier = Modifier.size(18.dp))
+                    }
+                }
+                StatusChip(job.status, job.activePhase)
+            }
+
+            LinearProgressIndicator(
+                progress = { (job.progress / 100f).coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+            )
+
+            // #7 Live Speed • Downloaded Size • ETA
+            val metrics = job.speedMetricsText()
+            if (metrics.isNotBlank()) {
+                Text(
+                    text = metrics,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+
+            Text(
+                job.trackSummaryText(),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            Text(
+                job.detail,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
+                    OutlinedButton(onClick = onPause) {
+                        Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pause")
+                    }
+                    OutlinedButton(
+                        onClick = onCancel,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cancel")
+                    }
+                } else if (job.status in listOf(JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)) {
+                    Button(
+                        onClick = onResume,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Resume")
+                    }
+                    OutlinedButton(onClick = onEditTracks) {
+                        Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Edit Tracks")
+                    }
+                    OutlinedButton(onClick = onUpdateLink) {
+                        Icon(Icons.Default.Link, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Update Link")
+                    }
+                    OutlinedButton(
+                        onClick = onRemove,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Remove")
+                    }
+                } else if (job.status == JobStatus.COMPLETED) {
+                    if (job.outputUri.isNotBlank()) {
+                        Button(onClick = {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.parse(job.outputUri), "video/*")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                IconButton(
-                                    onClick = { viewModel.repo.moveJob(job.jobId, 1) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move Down", modifier = Modifier.size(18.dp))
-                                }
+                                context.startActivity(Intent.createChooser(intent, "Play Video"))
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Saved at ${job.outputPath}", Toast.LENGTH_LONG).show()
                             }
-                            StatusChip(job.status, job.activePhase)
-                        }
-
-                        LinearProgressIndicator(
-                            progress = { (job.progress / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(8.dp)
-                        )
-
-                        // #7 Live Speed • Downloaded Size • ETA
-                        val metrics = job.speedMetricsText()
-                        if (metrics.isNotBlank()) {
-                            Text(
-                                text = metrics,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                        }
-
-                        Text(
-                            job.trackSummaryText(),
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-
-                        Text(
-                            job.detail,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED) {
-                                OutlinedButton(onClick = {
-                                    if (job.isCriticalPhase) criticalPrompt = job to "pause"
-                                    else viewModel.repo.pause(job.jobId)
-                                }) {
-                                    Icon(Icons.Default.Pause, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Pause")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        if (job.isCriticalPhase) criticalPrompt = job to "cancel"
-                                        else viewModel.repo.cancel(job.jobId)
-                                    },
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                ) {
-                                    Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Cancel")
-                                }
-                            } else if (job.status in listOf(JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)) {
-                                Button(
-                                    onClick = { viewModel.repo.resume(job.jobId) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Resume")
-                                }
-                                OutlinedButton(onClick = { editTracksJob = job }) {
-                                    Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Edit Tracks")
-                                }
-                                OutlinedButton(onClick = { updateLinkJob = job }) {
-                                    Icon(Icons.Default.Link, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Update Link")
-                                }
-                                OutlinedButton(
-                                    onClick = { removePromptJob = job },
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                ) {
-                                    Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Remove")
-                                }
-                            } else if (job.status == JobStatus.COMPLETED) {
-                                if (job.outputUri.isNotBlank()) {
-                                    Button(onClick = {
-                                        try {
-                                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                setDataAndType(Uri.parse(job.outputUri), "video/*")
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(Intent.createChooser(intent, "Play Video"))
-                                        } catch (_: Exception) {
-                                            Toast.makeText(context, "Saved at ${job.outputPath}", Toast.LENGTH_LONG).show()
-                                        }
-                                    }) {
-                                        Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Play")
-                                    }
-                                }
-                                OutlinedButton(onClick = { viewModel.repo.remove(job.jobId, deleteWorkspace = true) }) {
-                                    Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Remove")
-                                }
-                            }
-
-                            TextButton(onClick = { showLogs = !showLogs }) {
-                                Text(if (showLogs) "Hide Logs" else "Logs (${job.logs.size})")
-                            }
-                            TextButton(onClick = { viewModel.openSendJobLog(job) }) {
-                                Icon(Icons.Default.Send, null, Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Send Log")
-                            }
-                        }
-
-                        if (showLogs) {
-                            HorizontalDivider()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                TextButton(onClick = { viewModel.openSendJobLog(job) }) {
-                                    Icon(Icons.Default.Send, null, Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Upload / Share", fontSize = 12.sp)
-                                }
-                                TextButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("MediaToolkit Log", job.logs.joinToString("\n")))
-                                    Toast.makeText(context, "Copied job log to clipboard", Toast.LENGTH_SHORT).show()
-                                }) {
-                                    Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Copy Log", fontSize = 12.sp)
-                                }
-                            }
-                            Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.background) {
-                                Text(
-                                    text = job.logs.takeLast(40).joinToString("\n").ifBlank { "(No log lines yet)" },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(10.dp),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 15.sp
-                                )
-                            }
+                        }) {
+                            Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Play")
                         }
                     }
+                    OutlinedButton(onClick = onRemoveCompleted) {
+                        Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Remove")
+                    }
+                }
+
+                TextButton(onClick = { showLogs = !showLogs }) {
+                    Text(if (showLogs) "Hide Logs" else "Logs (${job.logs.size})")
+                }
+                TextButton(onClick = onSendLog) {
+                    Icon(Icons.Default.Send, null, Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Send Log")
+                }
+            }
+
+            if (showLogs) {
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onSendLog) {
+                        Icon(Icons.Default.Send, null, Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Upload / Share", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("MediaToolkit Log", job.logs.joinToString("\n")))
+                        Toast.makeText(context, "Copied job log to clipboard", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy Log", fontSize = 12.sp)
+                    }
+                }
+                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.background) {
+                    Text(
+                        text = job.logs.takeLast(40).joinToString("\n").ifBlank { "(No log lines yet)" },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
                 }
             }
         }

@@ -12,8 +12,8 @@ android {
         applicationId = "com.mediatoolkit.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.3.5"
+        versionCode = 10
+        versionName = "1.4.0"
 
         buildConfigField("String", "UPDATE_REPO", "\"b01023680624-png/MediaToolkitAndroid\"")
 

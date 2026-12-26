@@ -8,20 +8,22 @@ import android.os.StatFs
 import android.provider.MediaStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -35,6 +37,31 @@ class DownloadEngine(
     private val nativeTools: NativeTools
 ) {
     private val aesKeyCache = ConcurrentHashMap<String, ByteArray>()
+    private val activeCalls = ConcurrentHashMap<String, MutableSet<Call>>()
+
+    /**
+     * Immediately aborts every in-flight OkHttp socket for [jobId] so Pause & Cancel
+     * react in milliseconds instead of waiting for blocking reads or 25s timeouts.
+     */
+    fun cancelActiveCalls(jobId: String) {
+        val calls = activeCalls[jobId] ?: return
+        val snapshot = synchronized(calls) { calls.toList() }
+        for (c in snapshot) {
+            try {
+                c.cancel()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun registerCall(jobId: String, call: Call) {
+        val set = activeCalls.getOrPut(jobId) { Collections.synchronizedSet(mutableSetOf()) }
+        set.add(call)
+    }
+
+    private fun unregisterCall(jobId: String, call: Call) {
+        activeCalls[jobId]?.remove(call)
+    }
 
     fun workspaceDir(jobId: String): File = File(context.filesDir, "mtk_jobs/$jobId")
 
@@ -102,6 +129,7 @@ class DownloadEngine(
         onStateUpdate: (DownloadJobState) -> Unit,
         onLog: (String) -> Unit
     ): DownloadJobState = withContext(Dispatchers.IO) {
+        val jobId = initialJob.jobId
         var job = initialJob.copy(
             status = JobStatus.RUNNING,
             speedBytesPerSec = 0L,
@@ -111,23 +139,40 @@ class DownloadEngine(
         )
         onStateUpdate(job)
 
+        try {
+            runJobInternal(job, isStopped, onStateUpdate, onLog)
+        } finally {
+            cancelActiveCalls(jobId)
+            activeCalls.remove(jobId)
+        }
+    }
+
+    private suspend fun runJobInternal(
+        initialJob: DownloadJobState,
+        isStopped: () -> Boolean,
+        onStateUpdate: (DownloadJobState) -> Unit,
+        onLog: (String) -> Unit
+    ): DownloadJobState {
+        val jobId = initialJob.jobId
+        var job = initialJob
+
         // Pre-flight storage safety check (#5)
         val availBytes = checkAvailableStorageBytes()
         if (availBytes < MIN_FREE_STORAGE_BYTES) {
             val msg = "Low storage space (${FormatUtils.formatBytes(availBytes)} free). Free up space and tap Resume."
             onLog("ERROR: $msg")
-            return@withContext job.copy(status = JobStatus.FAILED, activePhase = "", detail = msg)
+            return job.copy(status = JobStatus.FAILED, activePhase = "", detail = msg)
         }
 
-        val wsDir = workspaceDir(job.jobId)
+        val wsDir = workspaceDir(jobId)
         val tmpRoot = File(wsDir, "tmp").apply { mkdirs() }
         val tracksDir = File(wsDir, "tracks").apply { mkdirs() }
         val headersMap = CommandParser.parseHeadersMap(job.headers)
 
         val updatedTracks = job.tracks.toMutableList()
-        val totalJobDownloadedBytes = AtomicLong(
-            updatedTracks.sumOf { if (it.hasValidSavedFile()) File(it.savedFile).length() else 0L }
-        )
+        var completedTracksBytes = updatedTracks.sumOf {
+            if (it.hasValidSavedFile()) File(it.savedFile).length() else 0L
+        }
 
         // Step 1: Download, Merge & Decrypt each incomplete track (skipping already-saved tracks!)
         for (tIdx in updatedTracks.indices) {
@@ -140,7 +185,7 @@ class DownloadEngine(
                 job = job.copy(
                     tracks = updatedTracks.toList(),
                     progress = computeOverallProgress(updatedTracks, job.autoMux, false),
-                    downloadedBytes = totalJobDownloadedBytes.get()
+                    downloadedBytes = completedTracksBytes
                 )
                 onStateUpdate(job)
                 continue
@@ -159,9 +204,9 @@ class DownloadEngine(
 
             try {
                 val resolved = track.preResolved
-                    ?: loadResolvedPlaylist(job.jobId, track.trackId)
+                    ?: loadResolvedPlaylist(jobId, track.trackId)
                     ?: run {
-                        val (finalUrl, body) = fetcher.fetchText(track.mediaUrl, headersMap)
+                        val (finalUrl, body) = fetchTextCancellable(jobId, track.mediaUrl, headersMap, isStopped)
                         ManifestParser.parseHlsMediaPlaylist(
                             content = body,
                             baseUrl = finalUrl,
@@ -169,109 +214,180 @@ class DownloadEngine(
                         )
                     }
 
+                if (isStopped()) throw CancellationException("Paused")
                 if (resolved.segments.isEmpty()) {
                     throw RuntimeException("No segments found for ${track.label}")
                 }
                 // Persist segment list so DASH/HLS jobs survive full app restart
-                saveResolvedPlaylist(job.jobId, track.trackId, resolved)
+                saveResolvedPlaylist(jobId, track.trackId, resolved)
 
                 val trackTmpDir = File(tmpRoot, track.trackId).apply { mkdirs() }
                 val totalCount = resolved.segments.size + if (resolved.initUrl.isNotBlank()) 1 else 0
-                val doneCounter = AtomicInteger(0)
-                val sessionDownloadedBytes = AtomicLong(0L)
-                val trackBytesOnDisk = AtomicLong(0L)
-                val trackStartMs = System.currentTimeMillis()
-                val lastUiEmitMs = AtomicLong(0L)
+                val speedTracker = SpeedTracker(windowMs = 3000L, bucketMs = 250L)
 
-                // Download init segment if present (fMP4)
+                // Pre-scan already downloaded segments ONCE (prevents double-counting on Resume/Rescue!)
+                var preExistingCount = 0
+                var preExistingBytes = 0L
+                val pendingInitial = mutableListOf<SegmentItem>()
+
                 val initFile = if (resolved.initUrl.isNotBlank()) {
                     val f = File(trackTmpDir, "init.seg")
                     if (!f.isFile || f.length() == 0L) {
-                        val b = downloadFileWithRetry(resolved.initUrl, headersMap, f, job.retryCount, isStopped)
-                        sessionDownloadedBytes.addAndGet(b)
-                        totalJobDownloadedBytes.addAndGet(b)
+                        val b = downloadFileWithRetry(
+                            jobId = jobId,
+                            url = resolved.initUrl,
+                            headers = headersMap,
+                            dest = f,
+                            retries = job.retryCount,
+                            isStopped = isStopped,
+                            onChunkBytes = { n -> speedTracker.recordBytes(n) }
+                        )
+                        preExistingCount++
+                        // Note: bytes from init segment already counted inside speedTracker
+                        if (b <= 0L && f.isFile) preExistingBytes += f.length()
+                    } else {
+                        preExistingCount++
+                        preExistingBytes += f.length()
                     }
-                    trackBytesOnDisk.addAndGet(f.length())
-                    doneCounter.incrementAndGet()
                     f
                 } else null
 
-                // Helper to run a concurrent pass over a list of segments (skips already-saved!)
+                for (seg in resolved.segments) {
+                    if (isStopped()) throw CancellationException("Paused")
+                    val segFile = File(trackTmpDir, String.format("seg_%06d.seg", seg.index))
+                    if (segFile.isFile && segFile.length() > 0L) {
+                        preExistingCount++
+                        preExistingBytes += segFile.length()
+                    } else {
+                        pendingInitial += seg
+                    }
+                }
+
+                val doneCounter = AtomicInteger(preExistingCount)
+                val completedSegBytesOnDisk = AtomicLong(preExistingBytes)
+
+                // Emit immediate resume state if segments were already cached on disk
+                if (preExistingCount > 0) {
+                    val initPct = (preExistingCount.toFloat() / totalCount.toFloat()) * 100f
+                    updatedTracks[tIdx] = updatedTracks[tIdx].copy(progress = initPct)
+                    job = job.copy(
+                        tracks = updatedTracks.toList(),
+                        progress = computeOverallProgress(updatedTracks, job.autoMux, false),
+                        downloadedBytes = completedTracksBytes + preExistingBytes + speedTracker.totalBytes(),
+                        detail = "${track.label}: $preExistingCount/$totalCount (${initPct.toInt()}%)"
+                    )
+                    onStateUpdate(job)
+                }
+
+                // Fixed worker pool + dedicated 500ms live speed/ETA UI ticker (no coroutine explosion!)
                 suspend fun runSegmentPass(targets: List<SegmentItem>, retriesPerSeg: Int): List<SegmentItem> {
-                    val sem = Semaphore(job.threadCount.coerceIn(1, 16))
-                    val failedList = java.util.Collections.synchronizedList(mutableListOf<SegmentItem>())
+                    if (targets.isEmpty()) return emptyList()
+                    val cursor = AtomicInteger(0)
+                    val failedList = Collections.synchronizedList(mutableListOf<SegmentItem>())
+                    val workerCount = job.threadCount.coerceIn(1, 16).coerceAtMost(targets.size)
+
+                    fun emitLiveProgress() {
+                        if (isStopped()) return
+                        val done = doneCounter.get().coerceIn(0, totalCount)
+                        val pct = (done.toFloat() / totalCount.toFloat()) * 100f
+                        val liveSpeed = speedTracker.bytesPerSecond()
+                        val liveTotalBytes = completedTracksBytes + preExistingBytes + speedTracker.totalBytes()
+                        val remainingSegs = (totalCount - done).coerceAtLeast(0)
+                        val avgSegBytes = if (done > 0) {
+                            completedSegBytesOnDisk.get().toDouble() / done.toDouble()
+                        } else 0.0
+                        val eta = if (liveSpeed > 1024L && remainingSegs > 0 && avgSegBytes > 0.0) {
+                            ((remainingSegs * avgSegBytes) / liveSpeed.toDouble()).toLong()
+                        } else 0L
+
+                        updatedTracks[tIdx] = updatedTracks[tIdx].copy(progress = pct)
+                        job = job.copy(
+                            tracks = updatedTracks.toList(),
+                            progress = computeOverallProgress(updatedTracks, job.autoMux, false),
+                            speedBytesPerSec = liveSpeed,
+                            downloadedBytes = liveTotalBytes,
+                            etaSeconds = eta,
+                            detail = "${track.label}: $done/$totalCount (${pct.toInt()}%)"
+                        )
+                        onStateUpdate(job)
+                    }
 
                     coroutineScope {
-                        val tasks = targets.map { seg ->
-                            async(Dispatchers.IO) {
-                                sem.withPermit {
-                                    if (isStopped()) throw CancellationException("Paused")
-                                    val segFile = File(trackTmpDir, String.format("seg_%06d.seg", seg.index))
-                                    if (!segFile.isFile || segFile.length() == 0L) {
+                        // Single lightweight 500ms UI ticker: shows true live speed & drops to 0 B/s on stall
+                        val ticker = launch(Dispatchers.IO) {
+                            while (isActive && !isStopped()) {
+                                delay(500L)
+                                emitLiveProgress()
+                            }
+                        }
+
+                        try {
+                            val workers = List(workerCount) {
+                                launch(Dispatchers.IO) {
+                                    while (isActive && !isStopped()) {
+                                        val i = cursor.getAndIncrement()
+                                        if (i >= targets.size) break
+                                        val seg = targets[i]
+                                        val segFile = File(trackTmpDir, String.format("seg_%06d.seg", seg.index))
+                                        if (segFile.isFile && segFile.length() > 0L) {
+                                            continue
+                                        }
                                         try {
                                             val byteCount = if (seg.keyMethod == "AES-128" && seg.keyUri.isNotBlank()) {
-                                                val keyBytes = fetchAesKey(seg.keyUri, headersMap)
-                                                val encrypted = downloadBytesWithRetry(seg.url, headersMap, retriesPerSeg, isStopped)
+                                                val keyBytes = fetchAesKey(jobId, seg.keyUri, headersMap, isStopped)
+                                                val encrypted = downloadBytesWithRetry(
+                                                    jobId = jobId,
+                                                    url = seg.url,
+                                                    headers = headersMap,
+                                                    retries = retriesPerSeg,
+                                                    isStopped = isStopped,
+                                                    onChunkBytes = { n -> speedTracker.recordBytes(n) }
+                                                )
                                                 val plain = decryptAes128(encrypted, keyBytes, seg.keyIvHex)
                                                 writeAtomically(segFile, plain)
                                                 plain.size.toLong()
                                             } else {
-                                                downloadFileWithRetry(seg.url, headersMap, segFile, retriesPerSeg, isStopped)
+                                                downloadFileWithRetry(
+                                                    jobId = jobId,
+                                                    url = seg.url,
+                                                    headers = headersMap,
+                                                    dest = segFile,
+                                                    retries = retriesPerSeg,
+                                                    isStopped = isStopped,
+                                                    onChunkBytes = { n -> speedTracker.recordBytes(n) }
+                                                )
                                             }
-                                            sessionDownloadedBytes.addAndGet(byteCount)
-                                            totalJobDownloadedBytes.addAndGet(byteCount)
-                                            trackBytesOnDisk.addAndGet(byteCount)
+                                            completedSegBytesOnDisk.addAndGet(byteCount)
+                                            doneCounter.incrementAndGet()
                                         } catch (ce: CancellationException) {
                                             throw ce
                                         } catch (e: Exception) {
+                                            if (isStopped()) throw CancellationException("Paused")
                                             failedList.add(seg)
                                             onLog("WARN: Segment ${seg.index} failed: ${e.message}")
-                                            return@withPermit
                                         }
-                                    } else {
-                                        val existingLen = segFile.length()
-                                        trackBytesOnDisk.addAndGet(existingLen)
-                                        totalJobDownloadedBytes.addAndGet(existingLen)
-                                    }
-
-                                    val done = doneCounter.incrementAndGet()
-                                    val now = System.currentTimeMillis()
-                                    val prevEmit = lastUiEmitMs.get()
-                                    if (done == totalCount || (now - prevEmit >= 350L && lastUiEmitMs.compareAndSet(prevEmit, now))) {
-                                        val pct = (done.toFloat() / totalCount.toFloat()) * 100f
-                                        val elapsedSec = ((now - trackStartMs).coerceAtLeast(250L)) / 1000.0
-                                        val speed = (sessionDownloadedBytes.get() / elapsedSec).toLong()
-                                        val remainingSegs = (totalCount - done).coerceAtLeast(0)
-                                        val avgSegBytes = if (done > 0) trackBytesOnDisk.get().toDouble() / done else 0.0
-                                        val eta = if (speed > 1024L && remainingSegs > 0 && avgSegBytes > 0.0) {
-                                            ((remainingSegs * avgSegBytes) / speed).toLong()
-                                        } else 0L
-
-                                        updatedTracks[tIdx] = updatedTracks[tIdx].copy(progress = pct)
-                                        job = job.copy(
-                                            tracks = updatedTracks.toList(),
-                                            progress = computeOverallProgress(updatedTracks, job.autoMux, false),
-                                            speedBytesPerSec = speed,
-                                            downloadedBytes = totalJobDownloadedBytes.get(),
-                                            etaSeconds = eta,
-                                            detail = "${track.label}: $done/$totalCount (${pct.toInt()}%)"
-                                        )
-                                        onStateUpdate(job)
                                     }
                                 }
                             }
+                            workers.joinAll()
+                        } finally {
+                            ticker.cancel()
                         }
-                        tasks.awaitAll()
+                    }
+
+                    if (!isStopped()) {
+                        emitLiveProgress()
                     }
                     return failedList.toList()
                 }
 
                 // Main pass + up to 2 automatic missing-segment rescue passes (#5)!
-                var missingSegs = runSegmentPass(resolved.segments, job.retryCount)
+                var missingSegs = runSegmentPass(pendingInitial, job.retryCount)
                 var rescuePass = 1
                 while (missingSegs.isNotEmpty() && rescuePass <= 2 && !isStopped()) {
                     onLog("Auto-retry pass $rescuePass/2 for ${missingSegs.size} missing segment(s)...")
                     job = job.copy(
+                        speedBytesPerSec = 0L,
                         detail = "${track.label}: Retrying ${missingSegs.size} missing segment(s) (pass $rescuePass/2)..."
                     )
                     onStateUpdate(job)
@@ -337,6 +453,8 @@ class DownloadEngine(
 
                 // ONLY clean up raw segments AFTER merge + decryption verified!
                 trackTmpDir.deleteRecursively()
+                val finalSize = finalTrackFile.length()
+                completedTracksBytes += finalSize
 
                 updatedTracks[tIdx] = updatedTracks[tIdx].copy(
                     status = TrackStatus.COMPLETED,
@@ -347,15 +465,22 @@ class DownloadEngine(
                 job = job.copy(
                     tracks = updatedTracks.toList(),
                     progress = computeOverallProgress(updatedTracks, job.autoMux, false),
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    downloadedBytes = completedTracksBytes,
                     detail = "Saved ${track.label} ✓"
                 )
                 onStateUpdate(job)
-                onLog("Saved ${track.label} ✓ (${FormatUtils.formatBytes(finalTrackFile.length())})")
+                onLog("Saved ${track.label} ✓ (${FormatUtils.formatBytes(finalSize)})")
 
             } catch (ce: CancellationException) {
                 updatedTracks[tIdx] = updatedTracks[tIdx].copy(status = TrackStatus.PENDING)
                 throw ce
             } catch (e: Exception) {
+                if (isStopped()) {
+                    updatedTracks[tIdx] = updatedTracks[tIdx].copy(status = TrackStatus.PENDING)
+                    throw CancellationException("Paused")
+                }
                 updatedTracks[tIdx] = updatedTracks[tIdx].copy(
                     status = TrackStatus.FAILED,
                     error = e.message ?: "Track failed"
@@ -363,7 +488,7 @@ class DownloadEngine(
                 val savedCount = updatedTracks.count { it.hasValidSavedFile() }
                 val failDetail = "Failed on ${track.label}: ${e.message} ($savedCount track(s) safely saved — tap Resume or Update Link)"
                 onLog("ERROR: $failDetail")
-                return@withContext job.copy(
+                return job.copy(
                     tracks = updatedTracks.toList(),
                     status = JobStatus.FAILED,
                     activePhase = "",
@@ -377,7 +502,7 @@ class DownloadEngine(
         // Step 4: Final Lossless Muxing with bundled ARM64 FFmpeg + Export to Downloads/MediaToolkit/
         val completedTracks = updatedTracks.filter { it.hasValidSavedFile() }
         if (completedTracks.isEmpty()) {
-            return@withContext job.copy(status = JobStatus.FAILED, activePhase = "", detail = "No tracks completed.")
+            return job.copy(status = JobStatus.FAILED, activePhase = "", detail = "No tracks completed.")
         }
 
         val requiredMuxBytes = completedTracks.sumOf { File(it.savedFile).length() } + 32L * 1024L * 1024L
@@ -385,7 +510,7 @@ class DownloadEngine(
         if (freeNow < requiredMuxBytes) {
             val msg = "Not enough free storage to mux (${FormatUtils.formatBytes(freeNow)} free, need ~${FormatUtils.formatBytes(requiredMuxBytes)}). Free space and tap Resume — all tracks are safely saved!"
             onLog("ERROR: $msg")
-            return@withContext job.copy(
+            return job.copy(
                 tracks = updatedTracks.toList(),
                 status = JobStatus.FAILED,
                 activePhase = "",
@@ -414,8 +539,9 @@ class DownloadEngine(
                 onLog = onLog,
                 isCanceled = isStopped
             )
+            if (isStopped()) throw CancellationException("Paused")
             if (!ok) {
-                return@withContext job.copy(
+                return job.copy(
                     tracks = updatedTracks.toList(),
                     status = JobStatus.FAILED,
                     activePhase = "",
@@ -428,7 +554,7 @@ class DownloadEngine(
         }
 
         if (!stagedFinal.isFile || stagedFinal.length() <= 0L) {
-            return@withContext job.copy(
+            return job.copy(
                 tracks = updatedTracks.toList(),
                 status = JobStatus.FAILED,
                 activePhase = "",
@@ -495,7 +621,7 @@ class DownloadEngine(
         val displayFileName = "$safeName.$outExt"
         val (exportedPath, exportedUri, exportedBytes) = exportToPublicDownloads(exportSource, displayFileName)
         if (exportedBytes <= 0L) {
-            return@withContext job.copy(
+            return job.copy(
                 tracks = updatedTracks.toList(),
                 status = JobStatus.FAILED,
                 activePhase = "",
@@ -507,7 +633,7 @@ class DownloadEngine(
         // Clean up temporary workspace ONLY after verified non-zero export!
         wsDir.deleteRecursively()
 
-        job.copy(
+        return job.copy(
             tracks = updatedTracks.toList(),
             status = JobStatus.COMPLETED,
             progress = 100f,
@@ -521,20 +647,46 @@ class DownloadEngine(
         )
     }
 
-    private fun computeOverallProgress(tracks: List<TrackTask>, autoMux: Boolean, muxDone: Boolean): Float {
-        if (tracks.isEmpty()) return 0f
-        val totalWeight = tracks.size + if (autoMux) 1 else 0
-        var done = 0f
-        for (t in tracks) {
-            done += if (t.hasValidSavedFile()) 1f else (t.progress.coerceIn(0f, 100f) / 100f)
+    private suspend fun fetchTextCancellable(
+        jobId: String,
+        url: String,
+        headers: Map<String, String>,
+        isStopped: () -> Boolean
+    ): Pair<String, String> {
+        if (isStopped()) throw CancellationException("Paused")
+        val reqBuilder = Request.Builder().url(url)
+        if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            reqBuilder.header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
         }
-        if (autoMux && muxDone) done += 1f
-        return ((done / totalWeight.toFloat()) * 100f).coerceIn(0f, 100f)
+        for ((k, v) in headers) reqBuilder.header(k, v)
+        val call = fetcher.client.newCall(reqBuilder.build())
+        registerCall(jobId, call)
+        try {
+            call.execute().use { resp ->
+                if (isStopped()) throw CancellationException("Paused")
+                if (!resp.isSuccessful) {
+                    throw RuntimeException("HTTP ${resp.code} fetching manifest: ${resp.message}")
+                }
+                val finalUrl = resp.request.url.toString()
+                val body = resp.body?.string() ?: throw RuntimeException("Empty manifest response.")
+                return finalUrl to body
+            }
+        } catch (e: Exception) {
+            if (isStopped() || call.isCanceled()) throw CancellationException("Paused")
+            throw e
+        } finally {
+            unregisterCall(jobId, call)
+        }
     }
 
-    private suspend fun fetchAesKey(uri: String, headers: Map<String, String>): ByteArray {
+    private suspend fun fetchAesKey(
+        jobId: String,
+        uri: String,
+        headers: Map<String, String>,
+        isStopped: () -> Boolean
+    ): ByteArray {
         aesKeyCache[uri]?.let { return it }
-        val bytes = downloadBytesWithRetry(uri, headers, 3) { false }
+        val bytes = downloadBytesWithRetry(jobId, uri, headers, 3, isStopped) {}
         aesKeyCache[uri] = bytes
         return bytes
     }
@@ -550,19 +702,23 @@ class DownloadEngine(
     }
 
     private suspend fun downloadBytesWithRetry(
+        jobId: String,
         url: String,
         headers: Map<String, String>,
         retries: Int,
-        isStopped: () -> Boolean
+        isStopped: () -> Boolean,
+        onChunkBytes: (Long) -> Unit
     ): ByteArray {
         var lastErr: Exception? = null
         val maxRetries = retries.coerceIn(0, 10)
         for (attempt in 0..maxRetries) {
             if (isStopped()) throw CancellationException("Paused")
+            val reqBuilder = Request.Builder().url(url)
+            for ((k, v) in headers) reqBuilder.header(k, v)
+            val call = fetcher.segmentClient.newCall(reqBuilder.build())
+            registerCall(jobId, call)
             try {
-                val reqBuilder = Request.Builder().url(url)
-                for ((k, v) in headers) reqBuilder.header(k, v)
-                fetcher.segmentClient.newCall(reqBuilder.build()).execute().use { resp ->
+                call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val code = resp.code
                         if (code == 401 || code == 403 || code == 404 || code == 410) {
@@ -570,13 +726,31 @@ class DownloadEngine(
                         }
                         throw RuntimeException("HTTP $code")
                     }
-                    return resp.body?.bytes() ?: throw RuntimeException("Empty body")
+                    val body = resp.body ?: throw RuntimeException("Empty body")
+                    val baos = ByteArrayOutputStream(32768)
+                    val buf = ByteArray(16384)
+                    body.byteStream().use { inp ->
+                        while (true) {
+                            if (isStopped()) {
+                                call.cancel()
+                                throw CancellationException("Paused")
+                            }
+                            val n = inp.read(buf)
+                            if (n == -1) break
+                            if (n > 0) {
+                                baos.write(buf, 0, n)
+                                onChunkBytes(n.toLong())
+                            }
+                        }
+                    }
+                    return baos.toByteArray()
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (fatal: IllegalStateException) {
                 throw fatal
             } catch (e: Exception) {
+                if (isStopped() || call.isCanceled()) throw CancellationException("Paused")
                 lastErr = e
                 if (attempt < maxRetries) {
                     val isRateLimited = e.message?.contains("429") == true || e.message?.contains("503") == true
@@ -585,21 +759,96 @@ class DownloadEngine(
                     val jitter = (System.nanoTime() and 0xFFL)
                     delay(expMs + jitter)
                 }
+            } finally {
+                unregisterCall(jobId, call)
             }
         }
         throw lastErr ?: RuntimeException("Download failed")
     }
 
+    /**
+     * Streams a segment directly to disk in 16 KB chunks (low RAM, instant mid-segment cancel,
+     * and real-time chunk-level speed metering) before atomically renaming `.part` -> final file.
+     */
     private suspend fun downloadFileWithRetry(
+        jobId: String,
         url: String,
         headers: Map<String, String>,
         dest: File,
         retries: Int,
-        isStopped: () -> Boolean
+        isStopped: () -> Boolean,
+        onChunkBytes: (Long) -> Unit
     ): Long {
-        val bytes = downloadBytesWithRetry(url, headers, retries, isStopped)
-        writeAtomically(dest, bytes)
-        return bytes.size.toLong()
+        var lastErr: Exception? = null
+        val maxRetries = retries.coerceIn(0, 10)
+        val part = File(dest.parentFile, "${dest.name}.part")
+        for (attempt in 0..maxRetries) {
+            if (isStopped()) throw CancellationException("Paused")
+            val reqBuilder = Request.Builder().url(url)
+            for ((k, v) in headers) reqBuilder.header(k, v)
+            val call = fetcher.segmentClient.newCall(reqBuilder.build())
+            registerCall(jobId, call)
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
+                        if (code == 401 || code == 403 || code == 404 || code == 410) {
+                            throw IllegalStateException("HTTP $code (link may have expired)")
+                        }
+                        throw RuntimeException("HTTP $code")
+                    }
+                    val body = resp.body ?: throw RuntimeException("Empty body")
+                    var written = 0L
+                    val buf = ByteArray(16384)
+                    BufferedOutputStream(FileOutputStream(part), 32768).use { out ->
+                        body.byteStream().use { inp ->
+                            while (true) {
+                                if (isStopped()) {
+                                    call.cancel()
+                                    throw CancellationException("Paused")
+                                }
+                                val n = inp.read(buf)
+                                if (n == -1) break
+                                if (n > 0) {
+                                    out.write(buf, 0, n)
+                                    written += n.toLong()
+                                    onChunkBytes(n.toLong())
+                                }
+                            }
+                        }
+                    }
+                    if (written <= 0L) {
+                        part.delete()
+                        throw RuntimeException("Empty segment body")
+                    }
+                    if (!part.renameTo(dest)) {
+                        part.copyTo(dest, overwrite = true)
+                        part.delete()
+                    }
+                    return written
+                }
+            } catch (ce: CancellationException) {
+                part.delete()
+                throw ce
+            } catch (fatal: IllegalStateException) {
+                part.delete()
+                throw fatal
+            } catch (e: Exception) {
+                part.delete()
+                if (isStopped() || call.isCanceled()) throw CancellationException("Paused")
+                lastErr = e
+                if (attempt < maxRetries) {
+                    val isRateLimited = e.message?.contains("429") == true || e.message?.contains("503") == true
+                    val baseMs = if (isRateLimited) 1200L else 350L
+                    val expMs = (baseMs * (1L shl attempt.coerceAtMost(4))).coerceAtMost(5000L)
+                    val jitter = (System.nanoTime() and 0xFFL)
+                    delay(expMs + jitter)
+                }
+            } finally {
+                unregisterCall(jobId, call)
+            }
+        }
+        throw lastErr ?: RuntimeException("Download failed")
     }
 
     private fun writeAtomically(dest: File, data: ByteArray) {
@@ -700,5 +949,31 @@ class DownloadEngine(
 
     companion object {
         private const val MIN_FREE_STORAGE_BYTES = 150L * 1024L * 1024L // 150 MB safety floor
+
+        /**
+         * Realistic progress weighting so a 4.5 GB Video track represents ~80% of the bar
+         * instead of being weighted equally with a 30 KB subtitle track.
+         */
+        fun computeOverallProgress(tracks: List<TrackTask>, autoMux: Boolean, muxDone: Boolean): Float {
+            if (tracks.isEmpty()) return 0f
+            var totalWeight = 0f
+            var doneWeight = 0f
+            for (t in tracks) {
+                val w = when (t.kind) {
+                    TrackKind.VIDEO -> 80f
+                    TrackKind.AUDIO -> 10f
+                    TrackKind.SUBTITLE -> 3f
+                }
+                totalWeight += w
+                val frac = if (t.status == TrackStatus.COMPLETED) 1f else (t.progress.coerceIn(0f, 100f) / 100f)
+                doneWeight += w * frac
+            }
+            if (autoMux && tracks.size > 1) {
+                totalWeight += 7f
+                if (muxDone) doneWeight += 7f
+            }
+            if (totalWeight <= 0f) return 0f
+            return ((doneWeight / totalWeight) * 100f).coerceIn(0f, 100f)
+        }
     }
 }

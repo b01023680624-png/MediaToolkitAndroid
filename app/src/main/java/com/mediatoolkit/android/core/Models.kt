@@ -300,7 +300,11 @@ data class DownloadJobState(
 
     fun speedMetricsText(): String {
         val parts = mutableListOf<String>()
-        if (speedBytesPerSec > 0L) parts += FormatUtils.formatSpeed(speedBytesPerSec)
+        if (speedBytesPerSec > 0L) {
+            parts += FormatUtils.formatSpeed(speedBytesPerSec)
+        } else if (status == JobStatus.RUNNING && activePhase == "downloading") {
+            parts += "0 B/s"
+        }
         if (downloadedBytes > 0L) parts += FormatUtils.formatBytes(downloadedBytes)
         if (etaSeconds > 0L) parts += "ETA ${FormatUtils.formatEta(etaSeconds)}"
         return parts.joinToString("  •  ")
@@ -308,7 +312,7 @@ data class DownloadJobState(
 
     fun trackSummaryText(): String {
         val parts = tracks.map { t ->
-            val st = if (t.hasValidSavedFile()) TrackStatus.COMPLETED else t.status
+            val st = t.status
             val icon = when (st) {
                 TrackStatus.COMPLETED -> "✓"
                 TrackStatus.RUNNING -> "⟳"
