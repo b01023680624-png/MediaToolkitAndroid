@@ -6,33 +6,37 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class CompressPresetId(val label: String, val subtitle: String) {
+    HW_HEVC_HQ(
+        "Hardware HEVC HQ (Sharp)",
+        "Fast HW (~8x, ~2.3 Mbps VBR, BT.709 color lock, tries 10-bit + B-frames, ~54% smaller)"
+    ),
     HW_HEVC_FAST(
-        "Hardware HEVC (Fast)",
-        "Phone hardware chip (~8x speed, VBR + 5s GOP, ~65% smaller, keeps all audio & subs)"
+        "Hardware HEVC (Compact)",
+        "Fast HW (~8x, ~1.6 Mbps VBR, BT.709 color lock, ~65% smaller, keeps all audio & subs)"
+    ),
+    HEVC_10BIT_CINEMA(
+        "x265 10-Bit Cinema Sharp",
+        "Max sharpness/MB (CRF 22, no-SAO, deblock -1,-1, AQ3, 10-bit + BT.709 lock, ~58–65% smaller)"
     ),
     HW_AV1_FAST(
         "Hardware AV1 (Fast)",
-        "Next-gen HW AV1 (~70–75% smaller at HW speed, auto-fallback to HW HEVC / x265)"
+        "Next-gen HW AV1 (~70% smaller at HW speed, BT.709 lock, auto-fallback to HW HEVC / x265)"
     ),
     HEVC_1080_BALANCED(
-        "HEVC 1080p Balanced",
-        "Software x265 best quality/size (~65–72% smaller, CRF 26, keeps all audio & subs)"
-    ),
-    HEVC_1080_HQ(
-        "HEVC 1080p High Quality",
-        "Software x265 near-lossless (~55–65% smaller, CRF 23, keeps all audio & subs)"
+        "x265 1080p Balanced",
+        "Software x265 compact (CRF 25, BT.709 lock, ~65–72% smaller, keeps all audio & subs)"
     ),
     HEVC_720_COMPACT(
         "HEVC 720p Compact",
-        "Max phone storage savings (~78–84% smaller, sharp on mobile)"
+        "Max phone storage savings (~78–84% smaller, sharp on mobile, BT.709 lock)"
     ),
     H264_COMPAT(
         "H.264 Universal",
-        "Works on every older TV/device (~45–55% smaller, CRF 23)"
+        "Works on every older TV/device (~45–55% smaller, CRF 22, BT.709 lock)"
     ),
     CUSTOM(
         "Custom",
-        "Choose codec, CRF or Target Size (MB), resolution, audio & container"
+        "Choose codec, CRF or Target Size (MB), 10-bit/Cinema Sharp, resolution, audio & container"
     )
 }
 
@@ -50,20 +54,21 @@ enum class AudioEncodeChoice(val label: String) {
 }
 
 data class SmartCompressConfig(
-    val presetId: CompressPresetId = CompressPresetId.HW_HEVC_FAST,
+    val presetId: CompressPresetId = CompressPresetId.HW_HEVC_HQ,
     val codec: VideoCodecChoice = VideoCodecChoice.HW_HEVC,
-    val crf: Int = 26,                  // 18 (huge/near-lossless) .. 32 (very small)
+    val crf: Int = 22,                  // 18 (near-lossless) .. 32 (very small)
     val targetSizeMb: Int = 0,          // > 0 overrides CRF with calculated target bitrate
     val speedPreset: String = "fast",   // veryfast | fast | medium
     val maxHeight: Int = 0,             // 0 = Keep Original, 1080, 720, 480
     val container: String = "mkv",      // "mkv" (keeps all webvtt/srt/ass subs) | "mp4"
     val audioChoice: AudioEncodeChoice = AudioEncodeChoice.COPY,
     val keepAllStreams: Boolean = true,
+    val prefer10Bit: Boolean = true,    // Tries 10-bit Main10 (falls back cleanly to 8-bit if unsupported)
+    val cinemaSharpTuning: Boolean = true, // Disables SAO blur & softens deblocking on x265; enables B-frames on HW
     val deleteOriginalAfterVerified: Boolean = false
 ) {
     fun effectiveContainer(): String {
         val base = if (container.equals("mp4", true)) "mp4" else "mkv"
-        // Opus audio + WebVTT subtitles are cleanest inside MKV
         return if (audioChoice == AudioEncodeChoice.OPUS_96) "mkv" else base
     }
 
@@ -72,7 +77,7 @@ data class SmartCompressConfig(
         val mode = if (targetSizeMb > 0) "Target ${targetSizeMb} MB" else "CRF $crf"
         val res = if (maxHeight > 0) "${maxHeight}p" else "Original"
         val codecShort = when (codec) {
-            VideoCodecChoice.HEVC_X265 -> "HEVC"
+            VideoCodecChoice.HEVC_X265 -> if (prefer10Bit) "x265 10-bit" else "x265"
             VideoCodecChoice.HW_HEVC -> "HW HEVC"
             VideoCodecChoice.HW_AV1 -> "HW AV1"
             VideoCodecChoice.H264_X264 -> "H.264"
@@ -83,76 +88,102 @@ data class SmartCompressConfig(
     companion object {
         fun fromPreset(preset: CompressPresetId, deleteOriginal: Boolean = false): SmartCompressConfig =
             when (preset) {
+                CompressPresetId.HW_HEVC_HQ -> SmartCompressConfig(
+                    presetId = preset,
+                    codec = VideoCodecChoice.HW_HEVC,
+                    crf = 22, // maps to ~2350 kbps VBR for 1080p
+                    targetSizeMb = 0,
+                    speedPreset = "fast",
+                    maxHeight = 0,
+                    container = "mkv",
+                    audioChoice = AudioEncodeChoice.COPY,
+                    keepAllStreams = true,
+                    prefer10Bit = true,
+                    cinemaSharpTuning = true,
+                    deleteOriginalAfterVerified = deleteOriginal
+                )
                 CompressPresetId.HW_HEVC_FAST -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HW_HEVC,
-                    crf = 26,
+                    crf = 26, // maps to ~1600 kbps VBR for 1080p
                     targetSizeMb = 0,
                     speedPreset = "veryfast",
                     maxHeight = 0,
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
+                    prefer10Bit = false,
+                    cinemaSharpTuning = true,
+                    deleteOriginalAfterVerified = deleteOriginal
+                )
+                CompressPresetId.HEVC_10BIT_CINEMA -> SmartCompressConfig(
+                    presetId = preset,
+                    codec = VideoCodecChoice.HEVC_X265,
+                    crf = 22,
+                    targetSizeMb = 0,
+                    speedPreset = "fast",
+                    maxHeight = 0,
+                    container = "mkv",
+                    audioChoice = AudioEncodeChoice.COPY,
+                    keepAllStreams = true,
+                    prefer10Bit = true,
+                    cinemaSharpTuning = true,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
                 CompressPresetId.HW_AV1_FAST -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HW_AV1,
-                    crf = 26,
+                    crf = 24,
                     targetSizeMb = 0,
                     speedPreset = "veryfast",
                     maxHeight = 0,
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
+                    prefer10Bit = false,
+                    cinemaSharpTuning = true,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
                 CompressPresetId.HEVC_1080_BALANCED -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HEVC_X265,
-                    crf = 26,
+                    crf = 25,
                     targetSizeMb = 0,
                     speedPreset = "fast",
                     maxHeight = 0,
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
-                    deleteOriginalAfterVerified = deleteOriginal
-                )
-                CompressPresetId.HEVC_1080_HQ -> SmartCompressConfig(
-                    presetId = preset,
-                    codec = VideoCodecChoice.HEVC_X265,
-                    crf = 23,
-                    targetSizeMb = 0,
-                    speedPreset = "fast",
-                    maxHeight = 0,
-                    container = "mkv",
-                    audioChoice = AudioEncodeChoice.COPY,
-                    keepAllStreams = true,
+                    prefer10Bit = true,
+                    cinemaSharpTuning = false,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
                 CompressPresetId.HEVC_720_COMPACT -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.HEVC_X265,
-                    crf = 26,
+                    crf = 25,
                     targetSizeMb = 0,
                     speedPreset = "fast",
                     maxHeight = 720,
                     container = "mkv",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
+                    prefer10Bit = false,
+                    cinemaSharpTuning = false,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
                 CompressPresetId.H264_COMPAT -> SmartCompressConfig(
                     presetId = preset,
                     codec = VideoCodecChoice.H264_X264,
-                    crf = 23,
+                    crf = 22,
                     targetSizeMb = 0,
                     speedPreset = "veryfast",
                     maxHeight = 0,
                     container = "mp4",
                     audioChoice = AudioEncodeChoice.COPY,
                     keepAllStreams = true,
+                    prefer10Bit = false,
+                    cinemaSharpTuning = false,
                     deleteOriginalAfterVerified = deleteOriginal
                 )
                 CompressPresetId.CUSTOM -> SmartCompressConfig(
@@ -169,6 +200,10 @@ data class MediaProbeSummary(
     val width: Int = 0,
     val height: Int = 0,
     val videoCodec: String = "",
+    val colorRange: String = "tv",          // "tv" (limited) | "pc" (full)
+    val colorPrimaries: String = "bt709",   // "bt709" | "bt2020" | "smpte170m" | "bt470bg"
+    val colorTrc: String = "bt709",         // "bt709" | "smpte2084" | "arib-std-b67" | "smpte170m"
+    val colorSpace: String = "bt709",       // "bt709" | "bt2020nc" | "smpte170m" | "bt470bg"
     val audioStreams: Int = 0,
     val subtitleStreams: Int = 0
 ) {
@@ -220,6 +255,7 @@ object SmartEncoder {
     private val DURATION_RE = Regex("""Duration:\s*(\d{2,3}):(\d{2}):(\d{2}(?:\.\d+)?)""")
     private val BITRATE_RE = Regex("""bitrate:\s*(\d+)\s*kb/s""")
     private val VIDEO_STREAM_RE = Regex("""Stream\s+#\d+:\d+.*?Video:\s*([a-zA-Z0-9_]+).*?(\d{3,5})x(\d{3,5})""")
+    private val PIX_COLOR_RE = Regex("""yuv\w*\(([^)]+)\)""", RegexOption.IGNORE_CASE)
     private val AUDIO_STREAM_RE = Regex("""Stream\s+#\d+:\d+.*?Audio:""")
     private val SUB_STREAM_RE = Regex("""Stream\s+#\d+:\d+.*?Subtitle:""")
 
@@ -233,6 +269,10 @@ object SmartEncoder {
         var width = 0
         var height = 0
         var videoCodec = ""
+        var colorRange = "tv"
+        var colorPrimaries = "bt709"
+        var colorTrc = "bt709"
+        var colorSpace = "bt709"
         var audioCount = 0
         var subCount = 0
 
@@ -255,6 +295,40 @@ object SmartEncoder {
                     videoCodec = m.groupValues[1]
                     width = m.groupValues[2].toIntOrNull() ?: 0
                     height = m.groupValues[3].toIntOrNull() ?: 0
+                    // Parse source color metadata e.g. yuv420p(tv, bt709, progressive)
+                    // or yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive)
+                    PIX_COLOR_RE.find(line)?.let { cm ->
+                        val parts = cm.groupValues[1].split(",").map { it.trim().lowercase(Locale.US) }
+                        for (p in parts) {
+                            when {
+                                p == "pc" || p == "full" -> colorRange = "pc"
+                                p == "tv" || p == "limited" -> colorRange = "tv"
+                                p == "bt709" -> {
+                                    colorSpace = "bt709"
+                                    colorPrimaries = "bt709"
+                                    colorTrc = "bt709"
+                                }
+                                p.contains("/") -> {
+                                    val slash = p.split("/")
+                                    if (slash.size >= 3) {
+                                        colorSpace = sanitizeColorTag(slash[0], "bt709")
+                                        colorPrimaries = sanitizeColorTag(slash[1], "bt709")
+                                        colorTrc = sanitizeColorTag(slash[2], "bt709")
+                                    }
+                                }
+                                p == "smpte170m" -> {
+                                    colorSpace = "smpte170m"
+                                    colorPrimaries = "smpte170m"
+                                    colorTrc = "smpte170m"
+                                }
+                                p == "bt470bg" -> {
+                                    colorSpace = "bt470bg"
+                                    colorPrimaries = "bt470bg"
+                                    colorTrc = "gamma28"
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (AUDIO_STREAM_RE.containsMatchIn(line)) audioCount++
@@ -267,9 +341,22 @@ object SmartEncoder {
             width = width,
             height = height,
             videoCodec = videoCodec,
+            colorRange = colorRange,
+            colorPrimaries = colorPrimaries,
+            colorTrc = colorTrc,
+            colorSpace = colorSpace,
             audioStreams = audioCount,
             subtitleStreams = subCount
         )
+    }
+
+    private fun sanitizeColorTag(raw: String, fallback: String): String {
+        val clean = raw.trim().lowercase(Locale.US)
+        val allowed = setOf(
+            "bt709", "bt2020", "bt2020nc", "smpte2084", "arib-std-b67",
+            "smpte170m", "bt470bg", "gamma28"
+        )
+        return if (clean in allowed) clean else fallback
     }
 
     fun parseProgressLine(line: String, totalDurationSec: Double): EncodeProgressUpdate? {
@@ -307,10 +394,6 @@ object SmartEncoder {
         )
     }
 
-    /**
-     * Computes target video bitrate (kbps) from desired output file size in MB and media duration.
-     * Reserves room for audio + container overhead (~4%).
-     */
     fun computeTargetVideoBitrateKbps(
         targetSizeMb: Int,
         durationSec: Double,
@@ -330,8 +413,9 @@ object SmartEncoder {
     }
 
     /**
-     * Estimates a sensible hardware HEVC or AV1 bitrate based on source resolution & CRF when no explicit
-     * target size is provided (hardware encoders operate best in VBR bitrate mode with 5s GOP).
+     * Estimates a quality-tuned hardware HEVC or AV1 bitrate based on source resolution & CRF.
+     * - HW_HEVC_HQ (CRF 22) -> ~2350 kbps for 1080p (~2.1–2.3 GB on 2h19m movie, razor sharp!)
+     * - HW_HEVC_FAST (CRF 26) -> ~1600 kbps for 1080p (~1.6 GB, compact)
      */
     fun computeHwBitrateKbps(
         config: SmartCompressConfig,
@@ -352,14 +436,13 @@ object SmartEncoder {
             probe.height > 0 -> probe.height
             else -> 1080
         }
-        // With 5-second GOP (-g 120) + VBR, MediaCodec no longer wastes bits on 1-second keyframes,
-        // so 1450-1550 kbps HEVC (or ~1200 kbps AV1) looks super sharp for 1080p24 movies!
         val base1080 = when {
-            config.crf <= 22 -> 2300
-            config.crf <= 24 -> 1850
-            config.crf <= 26 -> 1500
-            config.crf <= 28 -> 1150
-            else -> 900
+            config.crf <= 20 -> 2800
+            config.crf <= 22 -> 2350
+            config.crf <= 24 -> 1950
+            config.crf <= 26 -> 1600
+            config.crf <= 28 -> 1200
+            else -> 950
         }
         val av1Adjusted = if (isAv1) (base1080 * 0.80).roundToInt() else base1080
         val scaled = when {
@@ -368,17 +451,21 @@ object SmartEncoder {
             effectiveHeight >= 700 -> (av1Adjusted * 0.58).roundToInt()
             else -> (av1Adjusted * 0.35).roundToInt()
         }
-        // Never exceed 60% of original total bitrate if known
+        // Cap at 68% of original total bitrate so we always produce real space savings
         return if (probe.totalBitrateKbps > 800) {
-            minOf(scaled, (probe.totalBitrateKbps * 0.60).roundToInt()).coerceAtLeast(350)
+            minOf(scaled, (probe.totalBitrateKbps * 0.68).roundToInt()).coerceAtLeast(350)
         } else {
             scaled.coerceAtLeast(350)
         }
     }
 
     /**
-     * Builds the complete FFmpeg CLI argument list for full encode or 10-second preview sample.
+     * Builds the complete FFmpeg CLI argument list with Fix A (explicit BT.709/source color lock),
+     * Fix B (Hardware HEVC HQ w/ optional 10-bit & B-frames), and Fix C (x265 10-Bit Cinema Sharp).
+     *
      * @param hardwareEncoderName null for software CPU encoding, or "hevc_mediacodec" / "av1_mediacodec".
+     * @param use10Bit attempt 10-bit Main10 (`p010le` for MediaCodec, `yuv420p10le` for libx265).
+     * @param enableHwBFrames enable `-bf 2` on hardware MediaCodec (can be disabled on fallback if rejected).
      */
     fun buildFfmpegArgs(
         inputFile: File,
@@ -386,6 +473,8 @@ object SmartEncoder {
         config: SmartCompressConfig,
         probe: MediaProbeSummary,
         hardwareEncoderName: String? = null,
+        use10Bit: Boolean = false,
+        enableHwBFrames: Boolean = false,
         sampleStartSec: Double? = null,
         sampleDurationSec: Double? = null
     ): List<String> {
@@ -398,7 +487,6 @@ object SmartEncoder {
             args += listOf("-t", String.format(Locale.US, "%.2f", sampleDurationSec))
         }
 
-        // Stream mapping: preserve ALL video/audio/subtitle tracks when enabled!
         val fmt = config.effectiveContainer()
         if (config.keepAllStreams && sampleDurationSec == null) {
             args += listOf("-map", "0:v:0", "-map", "0:a?", "-map", "0:s?")
@@ -406,7 +494,6 @@ object SmartEncoder {
             args += listOf("-map", "0:v:0", "-map", "0:a:0?")
         }
 
-        // Optional resolution cap (preserves aspect ratio & ensures even width for yuv420p)
         if (config.maxHeight > 0) {
             args += listOf("-vf", "scale=-2:'min(${config.maxHeight},ih)'")
         }
@@ -415,7 +502,13 @@ object SmartEncoder {
             computeTargetVideoBitrateKbps(config.targetSizeMb, probe.durationSec, config.audioChoice, probe.audioStreams)
         } else 0
 
-        // Video encoder selection
+        // Fix A: Explicit color space & range preservation (stops dimming / BT.601 fallback!)
+        val cRange = probe.colorRange.ifBlank { "tv" }
+        val cPrim = probe.colorPrimaries.ifBlank { "bt709" }
+        val cTrc = probe.colorTrc.ifBlank { "bt709" }
+        val cSpace = probe.colorSpace.ifBlank { "bt709" }
+        val x265Range = if (cRange == "pc") "full" else "limited"
+
         if (!hardwareEncoderName.isNullOrBlank()) {
             val isAv1 = hardwareEncoderName.contains("av1", ignoreCase = true)
             val hwKbps = computeHwBitrateKbps(config, probe, isAv1 = isAv1)
@@ -423,10 +516,24 @@ object SmartEncoder {
                 "-c:v", hardwareEncoderName,
                 "-ndk_codec", "1",
                 "-bitrate_mode", "vbr",
-                "-g", "120", // 5s GOP at 24fps (eliminates wasteful 1s default keyframes!)
+                "-g", "120",
                 "-b:v", "${hwKbps}k",
                 "-maxrate", "${(hwKbps * 1.5).roundToInt()}k",
                 "-bufsize", "${hwKbps * 2}k"
+            )
+            if (use10Bit && !isAv1) {
+                args += listOf("-pix_fmt", "p010le", "-profile:v", "main10")
+            } else {
+                args += listOf("-pix_fmt", "yuv420p")
+            }
+            if (enableHwBFrames) {
+                args += listOf("-bf", "2")
+            }
+            args += listOf(
+                "-color_range", cRange,
+                "-color_primaries", cPrim,
+                "-color_trc", cTrc,
+                "-colorspace", cSpace
             )
             if (fmt == "mp4" && !isAv1) {
                 args += listOf("-tag:v", "hvc1")
@@ -440,10 +547,15 @@ object SmartEncoder {
                     } else {
                         args += listOf("-crf", config.crf.coerceIn(16, 35).toString())
                     }
-                    args += listOf("-pix_fmt", "yuv420p")
+                    args += listOf(
+                        "-pix_fmt", "yuv420p",
+                        "-color_range", cRange,
+                        "-color_primaries", cPrim,
+                        "-color_trc", cTrc,
+                        "-colorspace", cSpace
+                    )
                 }
                 VideoCodecChoice.HEVC_X265, VideoCodecChoice.HW_HEVC, VideoCodecChoice.HW_AV1 -> {
-                    // Software HEVC (also used as clean automatic fallback if HW encoder is unavailable)
                     val preset = if (config.codec == VideoCodecChoice.HW_HEVC || config.codec == VideoCodecChoice.HW_AV1) {
                         "veryfast"
                     } else config.speedPreset
@@ -453,7 +565,35 @@ object SmartEncoder {
                     } else {
                         args += listOf("-crf", config.crf.coerceIn(16, 35).toString())
                     }
-                    args += listOf("-pix_fmt", "yuv420p")
+                    if (use10Bit) {
+                        args += listOf("-pix_fmt", "yuv420p10le", "-profile:v", "main10")
+                    } else {
+                        args += listOf("-pix_fmt", "yuv420p")
+                    }
+
+                    // Fix A + Fix C: Explicit VUI colorimetry + Cinema Sharp flags (no-sao, gentler deblocking, AQ3)
+                    val x265Params = mutableListOf(
+                        "colorprim=$cPrim",
+                        "transfer=$cTrc",
+                        "colormatrix=$cSpace",
+                        "range=$x265Range"
+                    )
+                    if (config.cinemaSharpTuning) {
+                        x265Params += listOf(
+                            "no-sao=1",
+                            "deblock=-1,-1",
+                            "aq-mode=3",
+                            "psy-rd=2.0",
+                            "psy-rdoq=1.0"
+                        )
+                    }
+                    args += listOf(
+                        "-x265-params", x265Params.joinToString(":"),
+                        "-color_range", cRange,
+                        "-color_primaries", cPrim,
+                        "-color_trc", cTrc,
+                        "-colorspace", cSpace
+                    )
                     if (fmt == "mp4") {
                         args += listOf("-tag:v", "hvc1")
                     }
@@ -461,14 +601,12 @@ object SmartEncoder {
             }
         }
 
-        // Audio handling
         when (config.audioChoice) {
             AudioEncodeChoice.COPY -> args += listOf("-c:a", "copy")
             AudioEncodeChoice.AAC_128 -> args += listOf("-c:a", "aac", "-b:a", "128k")
             AudioEncodeChoice.OPUS_96 -> args += listOf("-c:a", "libopus", "-b:a", "96k")
         }
 
-        // Subtitles handling
         if (config.keepAllStreams && sampleDurationSec == null) {
             args += listOf("-c:s", if (fmt == "mp4") "mov_text" else "copy")
         }

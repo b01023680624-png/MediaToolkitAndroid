@@ -284,21 +284,58 @@ class MediaToolsRunner(
         val probe = probeMedia(inputFile)
         onLog(
             "Source: ${probe.videoCodec.ifBlank { "video" }} ${probe.width}x${probe.height} • " +
-                "${probe.formattedDuration()} • ${FormatUtils.formatBytes(inputFile.length())} • " +
-                "${probe.audioStreams} audio, ${probe.subtitleStreams} sub(s)"
+                "${probe.colorPrimaries}/${probe.colorRange} • ${probe.formattedDuration()} • " +
+                "${FormatUtils.formatBytes(inputFile.length())} • ${probe.audioStreams} audio, ${probe.subtitleStreams} sub(s)"
         )
 
-        suspend fun attemptEncode(hwEncoder: String?): Boolean {
+        data class EncodeAttempt(
+            val label: String,
+            val hwEncoder: String?,
+            val use10Bit: Boolean,
+            val hwBFrames: Boolean
+        )
+
+        fun buildAttempts(): List<EncodeAttempt> = when (config.codec) {
+            VideoCodecChoice.HW_HEVC -> buildList {
+                if (config.prefer10Bit) {
+                    add(EncodeAttempt("Hardware HEVC 10-bit + B-frames", "hevc_mediacodec", use10Bit = true, hwBFrames = config.cinemaSharpTuning))
+                }
+                if (config.cinemaSharpTuning) {
+                    add(EncodeAttempt("Hardware HEVC 8-bit + B-frames", "hevc_mediacodec", use10Bit = false, hwBFrames = true))
+                }
+                add(EncodeAttempt("Hardware HEVC 8-bit VBR", "hevc_mediacodec", use10Bit = false, hwBFrames = false))
+                add(EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false))
+            }
+            VideoCodecChoice.HW_AV1 -> listOf(
+                EncodeAttempt("Hardware AV1 VBR", "av1_mediacodec", use10Bit = false, hwBFrames = false),
+                EncodeAttempt("Hardware HEVC fallback", "hevc_mediacodec", use10Bit = false, hwBFrames = false),
+                EncodeAttempt("Software libx265 fallback", null, use10Bit = false, hwBFrames = false)
+            )
+            VideoCodecChoice.HEVC_X265 -> buildList {
+                if (config.prefer10Bit) {
+                    add(EncodeAttempt("x265 10-Bit${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, use10Bit = true, hwBFrames = false))
+                }
+                add(EncodeAttempt("x265 8-Bit${if (config.cinemaSharpTuning) " Cinema Sharp" else ""}", null, use10Bit = false, hwBFrames = false))
+            }
+            VideoCodecChoice.H264_X264 -> listOf(
+                EncodeAttempt("H.264 (libx264)", null, use10Bit = false, hwBFrames = false)
+            )
+        }
+
+        val attempts = buildAttempts()
+        for ((idx, attempt) in attempts.withIndex()) {
+            if (isCanceled()) return@withContext false
             if (outputFile.exists()) outputFile.delete()
             val args = SmartEncoder.buildFfmpegArgs(
                 inputFile = inputFile,
                 outputFile = outputFile,
                 config = config,
                 probe = probe,
-                hardwareEncoderName = hwEncoder
+                hardwareEncoderName = attempt.hwEncoder,
+                use10Bit = attempt.use10Bit,
+                enableHwBFrames = attempt.hwBFrames
             )
-            val label = hwEncoder ?: config.codec.label
-            onLog("Running FFmpeg ($label) -> ${outputFile.name}...")
+            onLog("Running FFmpeg (${attempt.label}) -> ${outputFile.name}...")
             val code = nativeTools.runProcess(
                 bin = nativeTools.ffmpegBinary,
                 args = args,
@@ -314,26 +351,16 @@ class MediaToolsRunner(
             )
             if (isCanceled()) {
                 outputFile.delete()
-                return false
+                return@withContext false
             }
-            return code == 0 && outputFile.isFile && outputFile.length() > 0L
+            if (code == 0 && outputFile.isFile && outputFile.length() > 0L) {
+                return@withContext true
+            }
+            if (idx < attempts.lastIndex) {
+                onLog("${attempt.label} not supported on this device/build — trying ${attempts[idx + 1].label}...")
+            }
         }
-
-        when (config.codec) {
-            VideoCodecChoice.HW_AV1 -> {
-                if (attemptEncode("av1_mediacodec") || isCanceled()) return@withContext !isCanceled()
-                onLog("Hardware AV1 unavailable on this device — trying Hardware HEVC (hevc_mediacodec)...")
-                if (attemptEncode("hevc_mediacodec") || isCanceled()) return@withContext !isCanceled()
-                onLog("Hardware HEVC unavailable — falling back to fast libx265...")
-                attemptEncode(null)
-            }
-            VideoCodecChoice.HW_HEVC -> {
-                if (attemptEncode("hevc_mediacodec") || isCanceled()) return@withContext !isCanceled()
-                onLog("Hardware HEVC unavailable in CLI mode — switching cleanly to fast libx265...")
-                attemptEncode(null)
-            }
-            else -> attemptEncode(null)
-        }
+        false
     }
 
     suspend fun runPreviewSample(
@@ -356,44 +383,66 @@ class MediaToolsRunner(
 
             onLog(
                 "Encoding ${sampleDur.toInt()}s sample starting at ${FormatUtils.formatEta(sampleStart.toLong()).ifBlank { "00:00" }} " +
-                    "(${config.summary()})..."
+                    "(${config.summary()} • ${probe.colorPrimaries}/${probe.colorRange})..."
             )
 
-            suspend fun trySample(hwEncoder: String?): Boolean {
+            data class SampleAttempt(
+                val label: String,
+                val hwEncoder: String?,
+                val use10Bit: Boolean,
+                val hwBFrames: Boolean
+            )
+
+            val attempts = when (config.codec) {
+                VideoCodecChoice.HW_HEVC -> buildList {
+                    if (config.prefer10Bit) {
+                        add(SampleAttempt("HW HEVC 10-bit + B-frames", "hevc_mediacodec", true, config.cinemaSharpTuning))
+                    }
+                    if (config.cinemaSharpTuning) {
+                        add(SampleAttempt("HW HEVC 8-bit + B-frames", "hevc_mediacodec", false, true))
+                    }
+                    add(SampleAttempt("HW HEVC 8-bit VBR", "hevc_mediacodec", false, false))
+                    add(SampleAttempt("x265 fallback", null, false, false))
+                }
+                VideoCodecChoice.HW_AV1 -> listOf(
+                    SampleAttempt("HW AV1 VBR", "av1_mediacodec", false, false),
+                    SampleAttempt("HW HEVC fallback", "hevc_mediacodec", false, false),
+                    SampleAttempt("x265 fallback", null, false, false)
+                )
+                VideoCodecChoice.HEVC_X265 -> buildList {
+                    if (config.prefer10Bit) {
+                        add(SampleAttempt("x265 10-Bit Cinema Sharp", null, true, false))
+                    }
+                    add(SampleAttempt("x265 8-Bit Cinema Sharp", null, false, false))
+                }
+                VideoCodecChoice.H264_X264 -> listOf(
+                    SampleAttempt("H.264 (libx264)", null, false, false)
+                )
+            }
+
+            var ok = false
+            for ((idx, attempt) in attempts.withIndex()) {
+                if (isCanceled()) break
                 if (outFile.exists()) outFile.delete()
                 val args = SmartEncoder.buildFfmpegArgs(
                     inputFile = inFile,
                     outputFile = outFile,
                     config = config,
                     probe = probe,
-                    hardwareEncoderName = hwEncoder,
+                    hardwareEncoderName = attempt.hwEncoder,
+                    use10Bit = attempt.use10Bit,
+                    enableHwBFrames = attempt.hwBFrames,
                     sampleStartSec = sampleStart,
                     sampleDurationSec = sampleDur
                 )
                 val code = nativeTools.runProcess(nativeTools.ffmpegBinary, args, onLog, isCanceled)
-                return !isCanceled() && code == 0 && outFile.isFile && outFile.length() > 0L
-            }
-
-            val ok = when (config.codec) {
-                VideoCodecChoice.HW_AV1 -> {
-                    val av1 = trySample("av1_mediacodec")
-                    if (av1 || isCanceled()) av1 else {
-                        onLog("Hardware AV1 sample unavailable — trying Hardware HEVC...")
-                        val hevc = trySample("hevc_mediacodec")
-                        if (hevc || isCanceled()) hevc else {
-                            onLog("Hardware HEVC sample unavailable — testing fast libx265 fallback...")
-                            trySample(null)
-                        }
-                    }
+                if (!isCanceled() && code == 0 && outFile.isFile && outFile.length() > 0L) {
+                    ok = true
+                    break
                 }
-                VideoCodecChoice.HW_HEVC -> {
-                    val hw = trySample("hevc_mediacodec")
-                    if (!hw && !isCanceled()) {
-                        onLog("Hardware HEVC sample unavailable — testing fast libx265 fallback...")
-                        trySample(null)
-                    } else hw
+                if (!isCanceled() && idx < attempts.lastIndex) {
+                    onLog("${attempt.label} not supported — trying ${attempts[idx + 1].label}...")
                 }
-                else -> trySample(null)
             }
 
             if (isCanceled()) return@withContext PreviewSampleResult(false, "Preview canceled.")

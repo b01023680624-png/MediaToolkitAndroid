@@ -353,7 +353,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
     var trimEnd by remember { mutableStateOf("") }
     var trimReencode by remember { mutableStateOf(false) }
     var audioMode by remember { mutableStateOf("m4a_aac") }
-    var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST)) }
+    var smartConfig by remember { mutableStateOf(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_HQ)) }
     var useTargetSizeMode by remember { mutableStateOf(false) }
     var targetSizeMbText by remember { mutableStateOf("1500") }
     var decryptKeys by remember { mutableStateOf("") }
@@ -706,6 +706,22 @@ fun ToolsScreen(viewModel: MainViewModel) {
                                 enabled = !ts.running
                             )
                             Text("Preserve all audio & subtitle tracks", fontSize = 12.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = smartConfig.prefer10Bit,
+                                onCheckedChange = { smartConfig = smartConfig.copy(prefer10Bit = it) },
+                                enabled = !ts.running
+                            )
+                            Text("Prefer 10-bit (Main10) for richer colors (auto-fallback to 8-bit)", fontSize = 12.sp)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = smartConfig.cinemaSharpTuning,
+                                onCheckedChange = { smartConfig = smartConfig.copy(cinemaSharpTuning = it) },
+                                enabled = !ts.running
+                            )
+                            Text("Cinema Sharp tuning (no-SAO on x265 / B-frames on HW)", fontSize = 12.sp)
                         }
                     }
 

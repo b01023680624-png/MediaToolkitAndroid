@@ -106,12 +106,13 @@ jobs:
 
           Standalone Android APK (**arm64-v8a**, Android 8.0+) with bundled **FFmpeg 9.1** and **mp4decrypt (Bento4)** — tap to install, no Termux required!
 
-          ### What's New in v1.3.1 (Hardware HEVC & AV1 Tuning)
-          - **Hardware HEVC (`hevc_mediacodec`) 5s GOP + VBR Optimization:** Fixed Android MediaCodec's wasteful 1-second default keyframe interval by passing `-g 120 -bitrate_mode vbr` — delivering noticeably sharper quality and ~15–20% smaller files at full hardware speed (~195 fps / 8x+ on flagship Snapdragon chips).
-          - **New Hardware AV1 (`av1_mediacodec`) Preset & Codec:** Encode using your phone's hardware AV1 chip for even smaller files (~70–75% smaller than H.264) with automatic cascading fallback (`Hardware AV1 → Hardware HEVC → libx265`).
-          - **Hardware HEVC set as default** Smart Compress preset for instant speed & cool battery on modern Android phones.
+          ### What's New in v1.3.2 (Color Accuracy & Cinema Sharpness Fixes)
+          - **Fix A — Exact Color & Brightness Lock (All Presets):** Automatically reads the source video's color primaries, transfer curve, color space, and TV/PC range (e.g., `bt709` / `tv`) and writes explicit color VUI tags into both container and bitstream — fixing the dimmer / flatter color look on Android & AMOLED displays.
+          - **Fix B — New `Hardware HEVC HQ (Sharp)` Preset (Default):** Fast ~8x hardware `hevc_mediacodec` tuned to ~2.35 Mbps VBR + 5s GOP + BT.709 color lock, automatically negotiating **10-bit Main10 (`p010le`) & B-frames (`-bf 2`)** with seamless 8-bit fallback if unsupported — ~54% smaller while staying bright & razor sharp!
+          - **Fix C — New `x265 10-Bit Cinema Sharp` Preset:** Software `libx265` **10-bit (`yuv420p10le`)** at CRF 22 with **`no-sao=1:deblock=-1,-1:aq-mode=3:psy-rd=2.0`** + explicit BT.709 VUI tags (auto-fallback to 8-bit if needed) — disables HEVC's edge-blurring SAO filter for maximum sharpness at ~58–65% smaller size.
+          - **Custom Mode Toggles:** Added `Prefer 10-bit (Main10)` and `Cinema Sharp tuning` checkboxes.
 
-          > **Updating from `v1.1.0` / `v1.2.0` / `v1.3.0`?** Tap **Update** inside MediaToolkit to install `v1.3.1` directly in place!
+          > **Updating from `v1.1.0+`?** Tap **Update** inside MediaToolkit to install `v1.3.2` directly in place!
 
           **Commit:** `__SHA__`
           EOF

@@ -10,8 +10,7 @@ import java.io.File
 class SmartEncoderTest {
 
     @Test
-    fun parsesInspectOutputFromRealMkvSample() {
-        // Real inspect output matching the user's 4.8 GB 2h18m54s MKV with 2 WebVTT subtitles
+    fun parsesInspectOutputAndColorMetadataFromRealMkvSample() {
         val lines = listOf(
             "Input #0, matroska,webm, from 'inspect.mkv':",
             "  Duration: 02:18:54.68, start: 0.000000, bitrate: 4969 kb/s",
@@ -26,6 +25,10 @@ class SmartEncoderTest {
         assertEquals(1920, probe.width)
         assertEquals(1080, probe.height)
         assertEquals("h264", probe.videoCodec)
+        assertEquals("tv", probe.colorRange)
+        assertEquals("bt709", probe.colorPrimaries)
+        assertEquals("bt709", probe.colorTrc)
+        assertEquals("bt709", probe.colorSpace)
         assertEquals(1, probe.audioStreams)
         assertEquals(2, probe.subtitleStreams)
     }
@@ -38,25 +41,28 @@ class SmartEncoderTest {
         assertEquals(50.0f, upd!!.percent, 0.5f)
         assertEquals(2.0, upd.speedFactor, 0.01)
         assertEquals(24576L * 1024L, upd.outSizeBytes)
-        // Remaining ~4167s at 2.0x speed -> ~2084s ETA
         assertTrue(upd.etaSeconds in 2070L..2100L)
         assertTrue(upd.summaryLine().contains("2.00x"))
         assertTrue(upd.summaryLine().contains("ETA"))
     }
 
     @Test
-    fun computesTargetBitrateAndBuildsPreservingFfmpegArgs() {
+    fun fixABAndCArgsPreserveColorLockHwHevcHqAndX265CinemaSharp() {
         val probe = MediaProbeSummary(
             durationSec = 8334.68,
             totalBitrateKbps = 4969,
             width = 1920,
             height = 1080,
             videoCodec = "h264",
+            colorRange = "tv",
+            colorPrimaries = "bt709",
+            colorTrc = "bt709",
+            colorSpace = "bt709",
             audioStreams = 1,
             subtitleStreams = 2
         )
 
-        // 1500 MB target over 2h19m (~8335s) minus 160 kbps audio -> ~1300 kbps video
+        // Target size bitrate calculation: 1500 MB over 2h19m (~8335s)
         val targetKbps = SmartEncoder.computeTargetVideoBitrateKbps(
             targetSizeMb = 1500,
             durationSec = probe.durationSec,
@@ -65,56 +71,66 @@ class SmartEncoderTest {
         )
         assertTrue("Expected ~1250-1400 kbps, got $targetKbps", targetKbps in 1200..1450)
 
-        // Default HEVC Balanced preset preserves all audio & subtitle tracks in MKV
-        val cfg = SmartCompressConfig.fromPreset(CompressPresetId.HEVC_1080_BALANCED)
-        val args = SmartEncoder.buildFfmpegArgs(
+        // Fix B + Fix A: Hardware HEVC HQ (~2350 kbps VBR + 10-bit + B-frames + BT.709 color lock)
+        val hwHqCfg = SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_HQ)
+        val hwHqArgs = SmartEncoder.buildFfmpegArgs(
             inputFile = File("/tmp/in.mkv"),
             outputFile = File("/tmp/out.mkv"),
-            config = cfg,
+            config = hwHqCfg,
             probe = probe,
-            hardwareEncoderName = null
+            hardwareEncoderName = "hevc_mediacodec",
+            use10Bit = true,
+            enableHwBFrames = true
         )
-        assertTrue(args.contains("libx265"))
-        assertTrue(args.contains("-g"))
-        assertTrue(args.contains("120"))
-        assertTrue(args.contains("-map"))
-        assertTrue(args.contains("0:a?"))
-        assertTrue(args.contains("0:s?"))
-        assertTrue(args.contains("-c:a"))
-        assertTrue(args.contains("copy"))
-        assertTrue(args.contains("-c:s"))
-        assertFalse(args.contains("hevc_mediacodec"))
+        assertTrue(hwHqArgs.contains("hevc_mediacodec"))
+        assertTrue(hwHqArgs.contains("-ndk_codec"))
+        assertTrue(hwHqArgs.contains("-bitrate_mode"))
+        assertTrue(hwHqArgs.contains("vbr"))
+        assertTrue(hwHqArgs.contains("-g"))
+        assertTrue(hwHqArgs.contains("120"))
+        assertTrue(hwHqArgs.contains("p010le"))
+        assertTrue(hwHqArgs.contains("main10"))
+        assertTrue(hwHqArgs.contains("-bf"))
+        assertTrue(hwHqArgs.contains("-color_primaries"))
+        assertTrue(hwHqArgs.contains("bt709"))
+        assertTrue(hwHqArgs.contains("-color_range"))
+        assertTrue(hwHqArgs.contains("tv"))
+        assertTrue(hwHqArgs.contains("0:s?"))
 
-        // Hardware HEVC args include hevc_mediacodec + -ndk_codec 1 + -bitrate_mode vbr + -g 120
-        val hwArgs = SmartEncoder.buildFfmpegArgs(
-            inputFile = File("/tmp/in.mkv"),
-            outputFile = File("/tmp/out.mkv"),
-            config = SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST),
-            probe = probe,
-            hardwareEncoderName = "hevc_mediacodec"
-        )
-        assertTrue(hwArgs.contains("hevc_mediacodec"))
-        assertTrue(hwArgs.contains("-ndk_codec"))
-        assertTrue(hwArgs.contains("-bitrate_mode"))
-        assertTrue(hwArgs.contains("vbr"))
-        assertTrue(hwArgs.contains("-g"))
-        assertTrue(hwArgs.contains("120"))
+        val hqKbps = SmartEncoder.computeHwBitrateKbps(hwHqCfg, probe, isAv1 = false)
+        val fastKbps = SmartEncoder.computeHwBitrateKbps(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST), probe, isAv1 = false)
+        assertTrue("Expected HW HQ ($hqKbps) > HW Compact ($fastKbps)", hqKbps > fastKbps)
 
-        // Hardware AV1 args include av1_mediacodec with lower bitrate than HEVC
-        val av1Args = SmartEncoder.buildFfmpegArgs(
+        // Fix C + Fix A: x265 10-Bit Cinema Sharp (yuv420p10le + no-sao + deblock -1,-1 + AQ3 + BT.709 VUI)
+        val cinemaCfg = SmartCompressConfig.fromPreset(CompressPresetId.HEVC_10BIT_CINEMA)
+        val cinemaArgs = SmartEncoder.buildFfmpegArgs(
             inputFile = File("/tmp/in.mkv"),
             outputFile = File("/tmp/out.mkv"),
-            config = SmartCompressConfig.fromPreset(CompressPresetId.HW_AV1_FAST),
+            config = cinemaCfg,
             probe = probe,
-            hardwareEncoderName = "av1_mediacodec"
+            hardwareEncoderName = null,
+            use10Bit = true
         )
-        assertTrue(av1Args.contains("av1_mediacodec"))
-        assertTrue(av1Args.contains("vbr"))
-        val hevcKbps = SmartEncoder.computeHwBitrateKbps(SmartCompressConfig.fromPreset(CompressPresetId.HW_HEVC_FAST), probe, isAv1 = false)
+        assertTrue(cinemaArgs.contains("libx265"))
+        assertTrue(cinemaArgs.contains("yuv420p10le"))
+        assertTrue(cinemaArgs.contains("main10"))
+        val x265ParamIdx = cinemaArgs.indexOf("-x265-params")
+        assertTrue(x265ParamIdx >= 0)
+        val x265Params = cinemaArgs[x265ParamIdx + 1]
+        assertTrue(x265Params.contains("no-sao=1"))
+        assertTrue(x265Params.contains("deblock=-1,-1"))
+        assertTrue(x265Params.contains("aq-mode=3"))
+        assertTrue(x265Params.contains("colorprim=bt709"))
+        assertTrue(x265Params.contains("transfer=bt709"))
+        assertTrue(x265Params.contains("colormatrix=bt709"))
+        assertTrue(x265Params.contains("range=limited"))
+        assertFalse(cinemaArgs.contains("hevc_mediacodec"))
+
+        // Hardware AV1 lower bitrate than HEVC
         val av1Kbps = SmartEncoder.computeHwBitrateKbps(SmartCompressConfig.fromPreset(CompressPresetId.HW_AV1_FAST), probe, isAv1 = true)
-        assertTrue("Expected AV1 bitrate ($av1Kbps) < HEVC bitrate ($hevcKbps)", av1Kbps < hevcKbps)
+        assertTrue("Expected AV1 bitrate ($av1Kbps) < HW HQ ($hqKbps)", av1Kbps < hqKbps)
 
-        // 10s sample estimation: 2 MB per 10s over 8335s -> ~1.67 GB
+        // 10s sample estimation
         val estFull = SmartEncoder.estimateFullSizeFromSample(2L * 1024L * 1024L, 10.0, 8335.0)
         assertTrue(estFull in 1_650_000_000L..1_800_000_000L)
     }
