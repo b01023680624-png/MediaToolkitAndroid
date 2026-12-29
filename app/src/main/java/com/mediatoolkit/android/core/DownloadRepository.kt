@@ -653,6 +653,25 @@ class DownloadRepository private constructor(private val appContext: Context) {
         return summary
     }
 
+    /**
+     * Quickly renames a queued, paused, failed, or canceled job without re-probing streams.
+     */
+    fun renameJob(jobId: String, newName: String): Boolean {
+        val clean = CommandParser.sanitizeFilename(newName)
+        if (clean.isBlank()) return false
+        var renamed = false
+        updateJob(jobId) { job ->
+            if (job.status == JobStatus.RUNNING || job.status == JobStatus.COMPLETED) return@updateJob job
+            renamed = true
+            job.copy(title = clean, saveName = clean)
+        }
+        if (renamed) {
+            appendLog(jobId, "--- Renamed to '$clean' ---")
+            savePersistedJobsAsync()
+        }
+        return renamed
+    }
+
     fun pause(jobId: String) {
         networkPauseFlags[jobId]?.set(false)
         pauseFlags[jobId]?.set(true)

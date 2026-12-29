@@ -77,6 +77,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -997,7 +998,9 @@ fun BatchImportModal(
     val draft by viewModel.batchDraft.collectAsState()
     val batch by viewModel.batchState.collectAsState()
 
-    val detectedCount = remember(draft.rawText) { BatchCommandSplitter.splitBatchInput(draft.rawText).size }
+    val entries = remember(draft.rawText) { BatchCommandSplitter.parseBatchEntries(draft.rawText) }
+    val detectedCount = entries.size
+    val startNum = draft.startNumText.toIntOrNull()?.coerceAtLeast(1) ?: 1
 
     AlertDialog(
         onDismissRequest = { if (!batch.running) onDismiss() },
@@ -1020,7 +1023,7 @@ fun BatchImportModal(
                     )
                 }
                 Text(
-                    "Paste multiple .m3u8 / .mpd URLs or full N_m3u8DL-RE / curl commands (separated by lines or blank lines). Links, quality, subtitles & container are saved automatically.",
+                    "Paste multiple .m3u8 / .mpd URLs or full commands. Name each link individually below (or write \"My Title | https://...\").",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1029,9 +1032,9 @@ fun BatchImportModal(
                     onValueChange = { v -> viewModel.updateBatchDraft { it.copy(rawText = v) } },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Links or Commands ($detectedCount detected)") },
-                    placeholder = { Text("https://.../ep01.m3u8\nhttps://.../ep02.m3u8\n...", fontSize = 12.sp) },
-                    minLines = 4,
-                    maxLines = 7,
+                    placeholder = { Text("Movie A | https://.../a.m3u8\nhttps://.../b.m3u8\n...", fontSize = 12.sp) },
+                    minLines = 3,
+                    maxLines = 6,
                     enabled = !batch.running
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1053,19 +1056,145 @@ fun BatchImportModal(
                         Text("Paste")
                     }
                     OutlinedButton(
-                        onClick = { viewModel.updateBatchDraft { it.copy(rawText = "") } },
+                        onClick = {
+                            viewModel.updateBatchDraft { it.copy(rawText = "", customNames = emptyMap()) }
+                        },
                         enabled = !batch.running && draft.rawText.isNotEmpty()
                     ) {
                         Text("Clear")
                     }
                 }
 
+                if (entries.isNotEmpty()) {
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Name Each Download (${entries.size})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (draft.customNames.values.any { it.isNotBlank() }) {
+                            TextButton(
+                                onClick = { viewModel.updateBatchDraft { it.copy(customNames = emptyMap()) } },
+                                enabled = !batch.running
+                            ) {
+                                Text("Reset Names", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    Text(
+                        "Leave any box blank to use the fallback prefix/numbering below.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    entries.forEachIndexed { idx, entry ->
+                        val epNum = startNum + idx
+                        val fallback = if (draft.titlePrefix.isNotBlank()) {
+                            "${draft.titlePrefix.trim()}${String.format("%02d", epNum)}"
+                        } else {
+                            "Episode_${String.format("%02d", epNum)}"
+                        }
+                        val currentName = if (draft.customNames.containsKey(idx)) {
+                            draft.customNames[idx].orEmpty()
+                        } else {
+                            entry.detectedName()
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            text = "#${idx + 1}",
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = currentName,
+                                        onValueChange = { v ->
+                                            viewModel.updateBatchDraft { d ->
+                                                d.copy(customNames = d.customNames + (idx to v))
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        placeholder = { Text(fallback, fontSize = 12.sp) },
+                                        singleLine = true,
+                                        enabled = !batch.running
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            val remaining = entries.filterIndexed { i, _ -> i != idx }
+                                            val rebuiltRaw = remaining.joinToString("\n\n") { e ->
+                                                if (e.inlineName.isNotBlank()) "${e.inlineName} | ${e.rawCommand}" else e.rawCommand
+                                            }
+                                            val shiftedNames = buildMap {
+                                                for ((k, v) in draft.customNames) {
+                                                    if (k < idx) put(k, v)
+                                                    else if (k > idx) put(k - 1, v)
+                                                }
+                                            }
+                                            viewModel.updateBatchDraft { d ->
+                                                d.copy(rawText = rebuiltRaw, customNames = shiftedNames)
+                                            }
+                                        },
+                                        enabled = !batch.running,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Clear,
+                                            contentDescription = "Remove link",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                if (entry.sourceHint.isNotBlank()) {
+                                    Text(
+                                        text = entry.sourceHint,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = draft.titlePrefix,
                         onValueChange = { v -> viewModel.updateBatchDraft { it.copy(titlePrefix = v) } },
                         modifier = Modifier.weight(1.7f),
-                        label = { Text("Title Prefix (optional)") },
+                        label = { Text("Fallback Prefix (optional)") },
                         placeholder = { Text("Show S01E") },
                         singleLine = true,
                         enabled = !batch.running
@@ -1162,7 +1291,8 @@ fun BatchImportModal(
                             muxFormat = draft.muxFormat,
                             rules = ui.presetRules,
                             skipDuplicates = draft.skipDuplicates,
-                            autoStart = draft.autoStart
+                            autoStart = draft.autoStart,
+                            customNames = draft.customNames
                         )
                     },
                     enabled = !batch.running && detectedCount > 0

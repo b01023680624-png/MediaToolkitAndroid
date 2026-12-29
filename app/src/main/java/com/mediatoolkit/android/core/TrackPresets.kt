@@ -128,20 +128,57 @@ data class TrackPresetRules(
     }
 }
 
+data class BatchEntry(
+    val rawCommand: String,
+    val inlineName: String = "",
+    val parsed: ParsedCommand,
+    val refererUrl: String = "",
+    val sourceHint: String = ""
+) {
+    /** Best pre-filled custom name from inline `Name | ...` or `--save-name`. */
+    fun detectedName(): String = inlineName.ifBlank { parsed.saveName }
+}
+
+fun compactUrlForDisplay(rawUrl: String): String {
+    val clean = rawUrl.trim().substringBefore("?").substringBefore("#")
+    val noScheme = clean.removePrefix("https://").removePrefix("http://").trimEnd('/')
+    if (noScheme.length <= 58) return noScheme
+    val host = noScheme.substringBefore("/")
+    val path = noScheme.substringAfter("/", "")
+    if (path.isBlank()) return noScheme.take(58) + "…"
+    val tail = path.takeLast((54 - host.length).coerceAtLeast(16))
+    return "$host/…$tail"
+}
+
 object BatchCommandSplitter {
     private val NEW_CMD_START_RE = Regex(
         """^(?:N_m3u8DL-RE(?:\.exe)?|curl(?:\.exe)?|https?://)""",
         RegexOption.IGNORE_CASE
     )
+    private val INLINE_NAMED_RE = Regex(
+        """^([^|\n]{1,120}?)\s*\|\s*(.+)$""",
+        setOf(RegexOption.DOT_MATCHES_ALL)
+    )
+
+    private fun looksLikeNamedStart(line: String): Boolean {
+        val pipeIdx = line.indexOf('|')
+        if (pipeIdx <= 0 || pipeIdx > 120) return false
+        val rhs = line.substring(pipeIdx + 1).trim()
+        return NEW_CMD_START_RE.containsMatchIn(rhs)
+    }
 
     /**
      * Splits pasted multi-episode text into individual URLs or commands.
      * Supports:
      * - One URL per line
+     * - Inline named lines: `My Movie | https://...` or `Ep 01 | N_m3u8DL-RE ...`
      * - Multiple N_m3u8DL-RE / curl commands separated by blank lines or starting on new lines
      * - Multi-line shell commands joined with trailing `\` or `^`
      */
-    fun splitBatchInput(raw: String): List<String> {
+    fun splitBatchInput(raw: String): List<String> =
+        parseBatchEntries(raw).map { it.rawCommand }
+
+    fun parseBatchEntries(raw: String): List<BatchEntry> {
         val normalized = raw.replace("\r\n", "\n").trim()
         if (normalized.isBlank()) return emptyList()
 
@@ -162,7 +199,9 @@ object BatchCommandSplitter {
                 continuedPrev = false
                 continue
             }
-            if (!continuedPrev && current.isNotEmpty() && NEW_CMD_START_RE.containsMatchIn(trimmed)) {
+            if (!continuedPrev && current.isNotEmpty() &&
+                (NEW_CMD_START_RE.containsMatchIn(trimmed) || looksLikeNamedStart(trimmed))
+            ) {
                 flush()
             }
             if (current.isNotEmpty()) current.append('\n')
@@ -171,10 +210,39 @@ object BatchCommandSplitter {
         }
         flush()
 
-        // Filter out non-URL garbage lines while keeping valid URLs and full commands
-        return items.filter { entry ->
-            val parsed = CommandParser.parsePastedCommand(entry)
-            parsed.url.isNotBlank()
+        val out = mutableListOf<BatchEntry>()
+        for (entry in items) {
+            var inlineName = ""
+            var cmdPart = entry
+            val m = INLINE_NAMED_RE.matchEntire(entry)
+            if (m != null) {
+                val lhs = m.groupValues[1].trim()
+                val rhs = m.groupValues[2].trim()
+                val testParsed = CommandParser.parsePastedCommand(rhs)
+                if (testParsed.url.isNotBlank() && !lhs.startsWith("http://", true) && !lhs.startsWith("https://", true)) {
+                    inlineName = lhs
+                    cmdPart = rhs
+                }
+            }
+            val parsed = CommandParser.parsePastedCommand(cmdPart)
+            if (parsed.url.isBlank()) continue
+
+            val hdrMap = CommandParser.parseHeadersMap(parsed.headers)
+            val ref = hdrMap.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value?.trim().orEmpty()
+                .ifBlank { hdrMap.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value?.trim().orEmpty() }
+            val hint = if (ref.startsWith("http://", true) || ref.startsWith("https://", true)) {
+                "Page: ${compactUrlForDisplay(ref)}"
+            } else {
+                "URL: ${compactUrlForDisplay(parsed.url)}"
+            }
+            out += BatchEntry(
+                rawCommand = cmdPart,
+                inlineName = inlineName,
+                parsed = parsed,
+                refererUrl = ref,
+                sourceHint = hint
+            )
         }
+        return out
     }
 }

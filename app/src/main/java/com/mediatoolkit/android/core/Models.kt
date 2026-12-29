@@ -298,6 +298,34 @@ data class DownloadJobState(
             else -> ""
         }
 
+    /**
+     * Extracts the webpage URL from Referer (or Origin) header so the user can always
+     * identify which page/episode a batch download came from and reopen it to refresh expired links.
+     */
+    fun refererUrl(): String {
+        val map = CommandParser.parseHeadersMap(headers)
+        val ref = map.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value?.trim().orEmpty()
+        if (ref.startsWith("http://", true) || ref.startsWith("https://", true)) return ref
+        val origin = map.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value?.trim().orEmpty()
+        if (origin.startsWith("http://", true) || origin.startsWith("https://", true)) return origin
+        return ""
+    }
+
+    /**
+     * Returns a compact, readable identifier for this job's source (Referer path if present,
+     * otherwise stream host + path without noisy auth query parameters).
+     */
+    fun sourceSummaryHint(): String {
+        val ref = refererUrl()
+        if (ref.isNotBlank()) {
+            return "Page: ${compactUrlForDisplay(ref)}"
+        }
+        if (sourceUrl.isNotBlank()) {
+            return "URL: ${compactUrlForDisplay(sourceUrl)}"
+        }
+        return ""
+    }
+
     fun speedMetricsText(): String {
         val parts = mutableListOf<String>()
         if (speedBytesPerSec > 0L) {

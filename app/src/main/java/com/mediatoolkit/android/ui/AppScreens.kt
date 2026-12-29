@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
@@ -101,6 +102,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mediatoolkit.android.BuildConfig
@@ -112,6 +114,7 @@ import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.JobStatus
 import com.mediatoolkit.android.core.StreamProbeResult
 import com.mediatoolkit.android.core.TrackKind
+import com.mediatoolkit.android.core.compactUrlForDisplay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -869,6 +872,59 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
     var editTracksJob by remember { mutableStateOf<DownloadJobState?>(null) }
     // #1 Update Link modal job
     var updateLinkJob by remember { mutableStateOf<DownloadJobState?>(null) }
+    // Quick Rename modal job
+    var renameJobTarget by remember { mutableStateOf<DownloadJobState?>(null) }
+    var renameJobDraft by remember { mutableStateOf("") }
+
+    // Quick Rename Dialog
+    renameJobTarget?.let { job ->
+        AlertDialog(
+            onDismissRequest = { renameJobTarget = null },
+            title = { Text("Rename Download", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val hint = job.sourceSummaryHint()
+                    if (hint.isNotBlank()) {
+                        Text(
+                            text = hint,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedTextField(
+                        value = renameJobDraft,
+                        onValueChange = { renameJobDraft = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Output Name") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clean = renameJobDraft.trim()
+                        renameJobTarget = null
+                        if (clean.isNotBlank()) {
+                            val ok = viewModel.repo.renameJob(job.jobId, clean)
+                            Toast.makeText(
+                                context,
+                                if (ok) "Renamed to $clean" else "Pause the download first to rename it",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    enabled = renameJobDraft.isNotBlank()
+                ) { Text("Save Name") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameJobTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
 
     // #4 Critical-Phase Warning Dialog (Decrypting / Merging / Muxing)
     criticalPrompt?.let { (job, action) ->
@@ -1017,6 +1073,10 @@ fun QueueScreen(jobs: List<DownloadJobState>, viewModel: MainViewModel) {
                     job = job,
                     onMoveUp = { viewModel.repo.moveJob(job.jobId, -1) },
                     onMoveDown = { viewModel.repo.moveJob(job.jobId, 1) },
+                    onRename = {
+                        renameJobDraft = job.saveName.ifBlank { job.title }
+                        renameJobTarget = job
+                    },
                     onPause = {
                         if (job.isCriticalPhase) criticalPrompt = job to "pause"
                         else viewModel.repo.pause(job.jobId)
@@ -1043,6 +1103,7 @@ private fun QueueJobCard(
     job: DownloadJobState,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
+    onRename: () -> Unit,
     onPause: () -> Unit,
     onCancel: () -> Unit,
     onResume: () -> Unit,
@@ -1054,6 +1115,24 @@ private fun QueueJobCard(
 ) {
     val context = LocalContext.current
     var showLogs by remember(job.jobId) { mutableStateOf(false) }
+    var showLinkInfo by remember(job.jobId) { mutableStateOf(false) }
+    val sourceHint = remember(job.sourceUrl, job.headers) { job.sourceSummaryHint() }
+    val refererUrl = remember(job.headers) { job.refererUrl() }
+
+    fun copyToClipboard(label: String, text: String, toastMsg: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    fun openInBrowser(url: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(context, "Could not open URL in browser", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1069,6 +1148,11 @@ private fun QueueJobCard(
                     fontSize = 15.sp,
                     modifier = Modifier.weight(1f)
                 )
+                if (job.status != JobStatus.RUNNING && job.status != JobStatus.COMPLETED) {
+                    IconButton(onClick = onRename, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Edit, contentDescription = "Rename", modifier = Modifier.size(16.dp))
+                    }
+                }
                 if (job.status == JobStatus.QUEUED || job.status == JobStatus.PAUSED) {
                     IconButton(onClick = onMoveUp, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", modifier = Modifier.size(18.dp))
@@ -1078,6 +1162,119 @@ private fun QueueJobCard(
                     }
                 }
                 StatusChip(job.status, job.activePhase)
+            }
+
+            if (sourceHint.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showLinkInfo = !showLinkInfo },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Link,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = sourceHint,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        if (showLinkInfo) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = "Toggle Link Info",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (showLinkInfo) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (refererUrl.isNotBlank()) {
+                            Text(
+                                "Source Page (Referer)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = refererUrl,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Button(onClick = { openInBrowser(refererUrl) }) {
+                                    Icon(Icons.Default.OpenInBrowser, null, Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Open Page", fontSize = 12.sp)
+                                }
+                                OutlinedButton(onClick = {
+                                    copyToClipboard("Source Page", refererUrl, "Copied source page URL")
+                                }) {
+                                    Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy Page", fontSize = 12.sp)
+                                }
+                            }
+                            HorizontalDivider()
+                        }
+
+                        Text(
+                            "Stream URL",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = job.sourceUrl,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(onClick = {
+                                copyToClipboard("Stream URL", job.sourceUrl, "Copied stream URL")
+                            }) {
+                                Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy URL", fontSize = 12.sp)
+                            }
+                            if (job.createdAt.isNotBlank()) {
+                                Text(
+                                    "Added: ${job.createdAt} • ${job.muxFormat.uppercase()}",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             LinearProgressIndicator(
@@ -1181,6 +1378,11 @@ private fun QueueJobCard(
                     }
                 }
 
+                TextButton(onClick = { showLinkInfo = !showLinkInfo }) {
+                    Icon(Icons.Default.Link, null, Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (showLinkInfo) "Hide Link" else "Link Info")
+                }
                 TextButton(onClick = { showLogs = !showLogs }) {
                     Text(if (showLogs) "Hide Logs" else "Logs (${job.logs.size})")
                 }
@@ -1203,9 +1405,7 @@ private fun QueueJobCard(
                         Text("Upload / Share", fontSize = 12.sp)
                     }
                     TextButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("MediaToolkit Log", job.logs.joinToString("\n")))
-                        Toast.makeText(context, "Copied job log to clipboard", Toast.LENGTH_SHORT).show()
+                        copyToClipboard("MediaToolkit Log", job.logs.joinToString("\n"), "Copied job log to clipboard")
                     }) {
                         Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
@@ -1460,6 +1660,7 @@ fun EditTracksModal(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UpdateLinkModal(
     job: DownloadJobState,
@@ -1468,17 +1669,102 @@ fun UpdateLinkModal(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var inputText by remember(job.jobId) { mutableStateOf(job.sourceUrl) }
+    var inputText by remember(job.jobId) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var errMsg by remember { mutableStateOf("") }
+    val refererUrl = remember(job.headers) { job.refererUrl() }
+
+    fun copyText(label: String, text: String, toast: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
+    }
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("Update Link & Resume", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "Which download is this?",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = job.title,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (refererUrl.isNotBlank()) {
+                            Text(
+                                text = "Page: $refererUrl",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Button(onClick = {
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(refererUrl)))
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "Could not open page in browser", Toast.LENGTH_SHORT).show()
+                                    }
+                                }) {
+                                    Icon(Icons.Default.OpenInBrowser, null, Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Open Page", fontSize = 12.sp)
+                                }
+                                OutlinedButton(onClick = {
+                                    copyText("Source Page", refererUrl, "Copied source page URL")
+                                }) {
+                                    Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy Page", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Old stream: ${compactUrlForDisplay(job.sourceUrl)}",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        TextButton(onClick = {
+                            copyText("Old Stream URL", job.sourceUrl, "Copied old stream URL")
+                        }) {
+                            Icon(Icons.Default.ContentCopy, null, Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy Old Stream URL", fontSize = 11.sp)
+                        }
+                    }
+                }
+
                 Text(
-                    "Paste a fresh stream URL or full N_m3u8DL-RE / curl command (for example if the old token expired).\n" +
+                    "Paste a fresh stream URL or full N_m3u8DL-RE / curl command below.\n" +
                         "All already-saved tracks and downloaded segments will be kept!",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1491,16 +1777,23 @@ fun UpdateLinkModal(
                     minLines = 3,
                     maxLines = 5
                 )
-                OutlinedButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                        if (clip.isNotBlank()) inputText = clip
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            if (clip.isNotBlank()) inputText = clip
+                        }
+                    ) {
+                        Icon(Icons.Default.ContentPaste, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Paste From Clipboard")
                     }
-                ) {
-                    Icon(Icons.Default.ContentPaste, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Paste From Clipboard")
+                    if (inputText.isNotEmpty()) {
+                        OutlinedButton(onClick = { inputText = "" }) {
+                            Text("Clear")
+                        }
+                    }
                 }
                 if (busy) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

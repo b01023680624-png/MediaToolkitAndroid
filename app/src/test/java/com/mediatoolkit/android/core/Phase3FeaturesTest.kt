@@ -90,6 +90,58 @@ class Phase3FeaturesTest {
         assertEquals("https://cdn.example.com/ep04/index.m3u8", CommandParser.parsePastedCommand(items[3]).url)
     }
 
+    @Test
+    fun batchEntriesParseInlineNamesAndSourceHints() {
+        val raw = """
+            Dear Octopus | https://cdn.example.com/movies/dear-octopus/master.m3u8?token=secret123
+            Pilot Episode | N_m3u8DL-RE "https://cdn.example.com/shows/s01e01/manifest.mpd" --header "Referer: https://watch.example.org/show/pilot-episode?ref=home"
+            N_m3u8DL-RE "https://cdn.example.com/shows/s01e02/manifest.mpd" --header "Origin: https://watch.example.org" --save-name "Episode Two"
+        """.trimIndent()
+
+        val entries = BatchCommandSplitter.parseBatchEntries(raw)
+        assertEquals(3, entries.size)
+
+        assertEquals("Dear Octopus", entries[0].inlineName)
+        assertEquals("Dear Octopus", entries[0].detectedName())
+        assertEquals("https://cdn.example.com/movies/dear-octopus/master.m3u8?token=secret123", entries[0].parsed.url)
+        assertTrue(entries[0].sourceHint.startsWith("URL: "))
+        assertFalse(entries[0].sourceHint.contains("secret123"))
+
+        assertEquals("Pilot Episode", entries[1].inlineName)
+        assertEquals("Pilot Episode", entries[1].detectedName())
+        assertEquals("https://watch.example.org/show/pilot-episode?ref=home", entries[1].refererUrl)
+        assertTrue(entries[1].sourceHint.startsWith("Page: watch.example.org/show/pilot-episode"))
+        assertFalse(entries[1].sourceHint.contains("ref=home"))
+
+        assertEquals("", entries[2].inlineName)
+        assertEquals("Episode Two", entries[2].detectedName())
+        assertEquals("https://watch.example.org", entries[2].refererUrl)
+        assertEquals("Page: watch.example.org", entries[2].sourceHint)
+    }
+
+    @Test
+    fun downloadJobStateExtractsRefererAndSourceSummaryHint() {
+        val withReferer = DownloadJobState(
+            jobId = "j1",
+            title = "My Movie",
+            sourceUrl = "https://cdn.example.com/a/b/c/master.m3u8?exp=99999&sig=abc",
+            headers = listOf("User-Agent: Chrome", "Referer: https://stream.site.test/watch/my-movie?autoplay=1"),
+            keys = emptyList(),
+            saveName = "My Movie",
+            muxFormat = "mkv",
+            autoMux = true,
+            threadCount = 8,
+            retryCount = 3,
+            tracks = emptyList()
+        )
+        assertEquals("https://stream.site.test/watch/my-movie?autoplay=1", withReferer.refererUrl())
+        assertEquals("Page: stream.site.test/watch/my-movie", withReferer.sourceSummaryHint())
+
+        val withoutReferer = withReferer.copy(headers = listOf("User-Agent: Chrome"))
+        assertEquals("", withoutReferer.refererUrl())
+        assertEquals("URL: cdn.example.com/a/b/c/master.m3u8", withoutReferer.sourceSummaryHint())
+    }
+
     // ------------------------------------------------------------------
     // #2 LogSharer Automatic Secret & Token Redaction
     // ------------------------------------------------------------------

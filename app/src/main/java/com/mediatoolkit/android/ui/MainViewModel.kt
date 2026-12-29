@@ -73,8 +73,37 @@ data class BatchDraftState(
     val startNumText: String = "1",
     val muxFormat: String = "mkv",
     val skipDuplicates: Boolean = true,
-    val autoStart: Boolean = true
-)
+    val autoStart: Boolean = true,
+    val customNames: Map<Int, String> = emptyMap()
+) {
+    fun customNamesToJson(): String {
+        val obj = org.json.JSONObject()
+        for ((k, v) in customNames) {
+            if (v.isNotBlank()) obj.put(k.toString(), v)
+        }
+        return obj.toString()
+    }
+
+    companion object {
+        fun parseCustomNames(raw: String?): Map<Int, String> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            return try {
+                val obj = org.json.JSONObject(raw)
+                val out = mutableMapOf<Int, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val idx = k.toIntOrNull() ?: continue
+                    val v = obj.optString(k, "")
+                    if (v.isNotBlank()) out[idx] = v
+                }
+                out
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+    }
+}
 
 data class ToolsUiState(
     val running: Boolean = false,
@@ -172,7 +201,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             startNumText = prefs.getString("batch_start_num", "1")?.ifBlank { "1" } ?: "1",
             muxFormat = prefs.getString("batch_mux_format", "mkv")?.ifBlank { "mkv" } ?: "mkv",
             skipDuplicates = prefs.getBoolean("batch_skip_duplicates", true),
-            autoStart = prefs.getBoolean("batch_auto_start", true)
+            autoStart = prefs.getBoolean("batch_auto_start", true),
+            customNames = BatchDraftState.parseCustomNames(prefs.getString("batch_custom_names", ""))
         )
     )
     val batchDraft: StateFlow<BatchDraftState> = _batchDraft.asStateFlow()
@@ -548,6 +578,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .putString("batch_mux_format", next.muxFormat)
             .putBoolean("batch_skip_duplicates", next.skipDuplicates)
             .putBoolean("batch_auto_start", next.autoStart)
+            .putString("batch_custom_names", next.customNamesToJson())
             .apply()
     }
 
@@ -563,9 +594,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         muxFormat: String,
         rules: TrackPresetRules,
         skipDuplicates: Boolean,
-        autoStart: Boolean
+        autoStart: Boolean,
+        customNames: Map<Int, String> = emptyMap()
     ) {
-        val entries = BatchCommandSplitter.splitBatchInput(rawInput)
+        val entries = BatchCommandSplitter.parseBatchEntries(rawInput)
         if (entries.isEmpty()) {
             _batchState.value = BatchImportState(statusLine = "No valid URLs or commands detected.")
             return
@@ -578,7 +610,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 startNumText = startNumber.coerceAtLeast(1).toString(),
                 muxFormat = muxFormat,
                 skipDuplicates = skipDuplicates,
-                autoStart = autoStart
+                autoStart = autoStart,
+                customNames = customNames
             )
         }
         batchJob?.cancel()
@@ -598,14 +631,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             entries.forEachIndexed { idx, entry ->
                 val epNum = startNumber + idx
-                val parsed = CommandParser.parsePastedCommand(entry)
+                val parsed = entry.parsed
                 val url = parsed.url
                 val fallbackName = if (titlePrefix.isNotBlank()) {
                     "$titlePrefix${String.format("%02d", epNum)}"
                 } else {
                     "Episode_${String.format("%02d", epNum)}"
                 }
-                val saveName = parsed.saveName.ifBlank { fallbackName }
+                val saveName = customNames[idx]?.trim()?.ifBlank { null }
+                    ?: entry.detectedName().ifBlank { fallbackName }
                 val muxFmt = parsed.muxFormat.ifBlank { chosenMuxFmt }
 
                 _batchState.value = _batchState.value.copy(
@@ -671,10 +705,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (added > 0 && failed == 0) {
-                // Advance start number & clear pasted draft now that everything queued cleanly
+                // Advance start number & clear pasted draft + custom names now that everything queued cleanly
                 updateBatchDraft {
                     it.copy(
                         rawText = "",
+                        customNames = emptyMap(),
                         startNumText = (startNumber + entries.size).toString()
                     )
                 }
