@@ -142,6 +142,24 @@ class Phase3FeaturesTest {
         assertEquals("URL: cdn.example.com/a/b/c/master.m3u8", withoutReferer.sourceSummaryHint())
     }
 
+    @Test
+    fun resolvedPlaylistCacheInvalidatesStaleHlsAndPreservesValidDash() {
+        val oldHls = "https://vod-adaptive-ak.vimeocdn.com/exp=1000/playlist.m3u8?pathsig=old"
+        val newHls = "https://vod-adaptive-ak.vimeocdn.com/exp=2000/playlist.m3u8?pathsig=new"
+        val mpdUrl = "https://cdn.example.com/video/manifest.mpd?token=abc"
+
+        // Same URL -> valid
+        assertTrue(DownloadEngine.isCachedPlaylistValid(oldHls, isDash = false, expectedMediaUrl = oldHls))
+        // Updated HLS URL -> MUST invalidate stale cache!
+        assertFalse(DownloadEngine.isCachedPlaylistValid(oldHls, isDash = false, expectedMediaUrl = newHls))
+        // Legacy HLS cache (no mediaUrl saved before v1.4.4) -> MUST invalidate so fresh playlist is fetched!
+        assertFalse(DownloadEngine.isCachedPlaylistValid("", isDash = false, expectedMediaUrl = newHls))
+        // Legacy DASH cache (no mediaUrl saved before v1.4.4) -> preserved across app restart
+        assertTrue(DownloadEngine.isCachedPlaylistValid("", isDash = false, expectedMediaUrl = mpdUrl))
+        // Updated DASH URL -> MUST invalidate stale cache!
+        assertFalse(DownloadEngine.isCachedPlaylistValid(mpdUrl, isDash = true, expectedMediaUrl = "$mpdUrl&v=2"))
+    }
+
     // ------------------------------------------------------------------
     // #2 LogSharer Automatic Secret & Token Redaction
     // ------------------------------------------------------------------

@@ -27,8 +27,10 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -69,12 +71,27 @@ class DownloadEngine(
 
     fun workspaceDir(jobId: String): File = File(context.filesDir, "mtk_jobs/$jobId")
 
-    fun saveResolvedPlaylist(jobId: String, trackId: String, resolved: ResolvedMediaPlaylist) {
+    fun deleteResolvedPlaylist(jobId: String, trackId: String) {
+        try {
+            File(workspaceDir(jobId), "resolved_$trackId.json").delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun saveResolvedPlaylist(
+        jobId: String,
+        trackId: String,
+        resolved: ResolvedMediaPlaylist,
+        sourceMediaUrl: String = "",
+        isDash: Boolean = false
+    ) {
         try {
             val dir = workspaceDir(jobId).apply { mkdirs() }
             val obj = JSONObject()
             obj.put("initUrl", resolved.initUrl)
             obj.put("isSubtitle", resolved.isSubtitle)
+            if (sourceMediaUrl.isNotBlank()) obj.put("mediaUrl", sourceMediaUrl)
+            obj.put("isDash", isDash)
             val arr = JSONArray()
             for (s in resolved.segments) {
                 val so = JSONObject()
@@ -91,11 +108,24 @@ class DownloadEngine(
         }
     }
 
-    fun loadResolvedPlaylist(jobId: String, trackId: String): ResolvedMediaPlaylist? {
+    /**
+     * Loads a cached resolved playlist only if it still matches [expectedMediaUrl].
+     * Prevents stale expired HLS segment URLs from being replayed after Update Link!
+     */
+    fun loadResolvedPlaylist(
+        jobId: String,
+        trackId: String,
+        expectedMediaUrl: String = ""
+    ): ResolvedMediaPlaylist? {
         val f = File(workspaceDir(jobId), "resolved_$trackId.json")
         if (!f.isFile) return null
         return try {
             val obj = JSONObject(f.readText())
+            val cachedUrl = obj.optString("mediaUrl", "")
+            val isDash = obj.optBoolean("isDash", false)
+            if (!isCachedPlaylistValid(cachedUrl, isDash, expectedMediaUrl)) {
+                return null
+            }
             val arr = obj.optJSONArray("segments") ?: return null
             val segs = mutableListOf<SegmentItem>()
             for (i in 0 until arr.length()) {
@@ -207,9 +237,12 @@ class DownloadEngine(
             onLog("--- Stage [${tIdx + 1}/${updatedTracks.size}]: ${track.label} ---")
 
             try {
+                val isDashTrack = track.mediaUrl.contains(".mpd", ignoreCase = true) ||
+                    (track.preResolved != null && track.mediaUrl.equals(job.sourceUrl, ignoreCase = true) && job.sourceUrl.contains(".mpd", ignoreCase = true))
                 val resolved = track.preResolved
-                    ?: loadResolvedPlaylist(jobId, track.trackId)
+                    ?: loadResolvedPlaylist(jobId, track.trackId, expectedMediaUrl = track.mediaUrl)
                     ?: run {
+                        onLog("Fetching media playlist for ${track.label}...")
                         val (finalUrl, body) = fetchTextCancellable(jobId, track.mediaUrl, headersMap, isStopped)
                         ManifestParser.parseHlsMediaPlaylist(
                             content = body,
@@ -222,8 +255,15 @@ class DownloadEngine(
                 if (resolved.segments.isEmpty()) {
                     throw RuntimeException("No segments found for ${track.label}")
                 }
-                // Persist segment list so DASH/HLS jobs survive full app restart
-                saveResolvedPlaylist(jobId, track.trackId, resolved)
+                // Persist segment list tagged with track.mediaUrl so DASH/HLS jobs survive app restart
+                // while automatically invalidating if Update Link changes track.mediaUrl
+                saveResolvedPlaylist(
+                    jobId = jobId,
+                    trackId = track.trackId,
+                    resolved = resolved,
+                    sourceMediaUrl = track.mediaUrl,
+                    isDash = isDashTrack
+                )
 
                 val trackTmpDir = File(tmpRoot, track.trackId).apply { mkdirs() }
                 val totalCount = resolved.segments.size + if (resolved.initUrl.isNotBlank()) 1 else 0
@@ -269,6 +309,8 @@ class DownloadEngine(
 
                 val doneCounter = AtomicInteger(preExistingCount)
                 val completedSegBytesOnDisk = AtomicLong(preExistingBytes)
+                val expiredLinkDetected = AtomicBoolean(false)
+                val expiredLinkReason = AtomicReference("")
 
                 // Emit immediate resume state if segments were already cached on disk
                 if (preExistingCount > 0) {
@@ -288,6 +330,7 @@ class DownloadEngine(
                     if (targets.isEmpty()) return emptyList()
                     val cursor = AtomicInteger(0)
                     val failedList = Collections.synchronizedList(mutableListOf<SegmentItem>())
+                    val consecutiveExpired = AtomicInteger(0)
                     val workerCount = job.threadCount.coerceIn(1, 24).coerceAtMost(targets.size)
 
                     fun emitLiveProgress() {
@@ -319,7 +362,7 @@ class DownloadEngine(
                     coroutineScope {
                         // Single lightweight 500ms UI ticker: shows true live speed & drops to 0 B/s on stall
                         val ticker = launch(Dispatchers.IO) {
-                            while (isActive && !isStopped()) {
+                            while (isActive && !isStopped() && !expiredLinkDetected.get()) {
                                 delay(500L)
                                 emitLiveProgress()
                             }
@@ -328,7 +371,7 @@ class DownloadEngine(
                         try {
                             val workers = List(workerCount) {
                                 launch(Dispatchers.IO) {
-                                    while (isActive && !isStopped()) {
+                                    while (isActive && !isStopped() && !expiredLinkDetected.get()) {
                                         val i = cursor.getAndIncrement()
                                         if (i >= targets.size) break
                                         val seg = targets[i]
@@ -361,6 +404,7 @@ class DownloadEngine(
                                                     onChunkBytes = { n -> speedTracker.recordBytes(n) }
                                                 )
                                             }
+                                            consecutiveExpired.set(0)
                                             completedSegBytesOnDisk.addAndGet(byteCount)
                                             doneCounter.incrementAndGet()
                                         } catch (ce: CancellationException) {
@@ -368,7 +412,22 @@ class DownloadEngine(
                                         } catch (e: Exception) {
                                             if (isStopped()) throw CancellationException("Paused")
                                             failedList.add(seg)
-                                            onLog("WARN: Segment ${seg.index} failed: ${e.message}")
+                                            val msg = e.message.orEmpty()
+                                            val isExpiredHttp = e is IllegalStateException &&
+                                                (msg.contains("HTTP 410") || msg.contains("HTTP 403") || msg.contains("HTTP 401"))
+                                            if (isExpiredHttp) {
+                                                val hitCount = consecutiveExpired.incrementAndGet()
+                                                if (hitCount <= 6) {
+                                                    onLog("WARN: Segment ${seg.index} failed: $msg")
+                                                }
+                                                if (hitCount >= 6 && expiredLinkDetected.compareAndSet(false, true)) {
+                                                    expiredLinkReason.set(msg)
+                                                    onLog("WARN: Stream token expired ($msg) — stopping immediately so you can tap Update Link (all ${doneCounter.get()} saved segments are safe).")
+                                                }
+                                            } else {
+                                                consecutiveExpired.set(0)
+                                                onLog("WARN: Segment ${seg.index} failed: $msg")
+                                            }
                                         }
                                     }
                                 }
@@ -388,7 +447,7 @@ class DownloadEngine(
                 // Main pass + up to 2 automatic missing-segment rescue passes (#5)!
                 var missingSegs = runSegmentPass(pendingInitial, job.retryCount)
                 var rescuePass = 1
-                while (missingSegs.isNotEmpty() && rescuePass <= 2 && !isStopped()) {
+                while (missingSegs.isNotEmpty() && !expiredLinkDetected.get() && rescuePass <= 2 && !isStopped()) {
                     onLog("Auto-retry pass $rescuePass/2 for ${missingSegs.size} missing segment(s)...")
                     job = job.copy(
                         speedBytesPerSec = 0L,
@@ -401,6 +460,17 @@ class DownloadEngine(
                 }
 
                 if (isStopped()) throw CancellationException("Paused")
+
+                if (expiredLinkDetected.get()) {
+                    // Discard cached HLS segment list so the next Update Link / Resume always fetches fresh URLs
+                    if (!isDashTrack) {
+                        deleteResolvedPlaylist(jobId, track.trackId)
+                    }
+                    val reason = expiredLinkReason.get().ifBlank { "HTTP 410/403" }
+                    throw RuntimeException(
+                        "Link expired ($reason) at ${doneCounter.get()}/$totalCount segments — tap Update Link with a fresh command to finish the remaining ${totalCount - doneCounter.get()} segment(s)."
+                    )
+                }
 
                 if (missingSegs.isNotEmpty()) {
                     throw RuntimeException(
@@ -990,6 +1060,16 @@ class DownloadEngine(
 
     companion object {
         private const val MIN_FREE_STORAGE_BYTES = 150L * 1024L * 1024L // 150 MB safety floor
+
+        fun isCachedPlaylistValid(cachedUrl: String, isDash: Boolean, expectedMediaUrl: String): Boolean {
+            if (expectedMediaUrl.isBlank()) return true
+            if (cachedUrl.isNotBlank() && cachedUrl != expectedMediaUrl) return false
+            // Legacy cache file (pre-v1.4.4 without mediaUrl): discard for HLS so fresh mediaUrl is always fetched
+            if (cachedUrl.isBlank() && !isDash && !expectedMediaUrl.contains(".mpd", ignoreCase = true)) {
+                return false
+            }
+            return true
+        }
 
         /**
          * Realistic progress weighting so a 4.5 GB Video track represents ~80% of the bar

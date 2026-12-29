@@ -465,8 +465,11 @@ class DownloadRepository private constructor(private val appContext: Context) {
         if (probed != null) {
             saveProbedStreams(jobId, probed)
         }
+        val isDash = probed?.manifestType?.equals("DASH", ignoreCase = true) == true
         for (t in tracks) {
-            t.preResolved?.let { engine.saveResolvedPlaylist(jobId, t.trackId, it) }
+            t.preResolved?.let {
+                engine.saveResolvedPlaylist(jobId, t.trackId, it, sourceMediaUrl = t.mediaUrl, isDash = isDash)
+            }
         }
 
         val cleanName = CommandParser.sanitizeFilename(saveName).ifBlank {
@@ -530,8 +533,15 @@ class DownloadRepository private constructor(private val appContext: Context) {
             selectedSubtitles = selectedSubtitles,
             existingTracks = current.tracks
         )
+        val isDash = probed.manifestType.equals("DASH", ignoreCase = true)
         for (t in newTracks) {
-            t.preResolved?.let { engine.saveResolvedPlaylist(jobId, t.trackId, it) }
+            if (t.hasValidSavedFile()) continue
+            val pre = t.preResolved
+            if (pre != null) {
+                engine.saveResolvedPlaylist(jobId, t.trackId, pre, sourceMediaUrl = t.mediaUrl, isDash = isDash)
+            } else {
+                engine.deleteResolvedPlaylist(jobId, t.trackId)
+            }
         }
 
         val cleanName = CommandParser.sanitizeFilename(saveName).ifBlank { current.saveName }
@@ -594,6 +604,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
             val probed = fetcher.probeStreams(newUrl, newHeaders)
             refreshedProbed = probed
             saveProbedStreams(jobId, probed)
+            val isDash = probed.manifestType.equals("DASH", ignoreCase = true)
             val allFresh = probed.videos + probed.audios + probed.subtitles
             val byKey = allFresh.associateBy { it.stableMatchKey() }
 
@@ -602,28 +613,57 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     old // Already saved on disk — never touch!
                 } else {
                     val matched = byKey[old.matchKey]
-                        ?: allFresh.firstOrNull { it.kind == old.kind && it.language.equals(old.language, true) }
+                        ?: when (old.kind) {
+                            TrackKind.VIDEO -> allFresh.firstOrNull {
+                                it.kind == TrackKind.VIDEO &&
+                                    it.resolution.isNotBlank() &&
+                                    old.label.contains(it.resolution, ignoreCase = true)
+                            }
+                            TrackKind.AUDIO, TrackKind.SUBTITLE -> allFresh.firstOrNull {
+                                it.kind == old.kind &&
+                                    old.language.isNotBlank() &&
+                                    it.language.equals(old.language, true) &&
+                                    it.name.isNotBlank() &&
+                                    old.label.contains(it.name, ignoreCase = true)
+                            } ?: allFresh.firstOrNull {
+                                it.kind == old.kind &&
+                                    old.language.isNotBlank() &&
+                                    it.language.equals(old.language, true)
+                            } ?: allFresh.firstOrNull {
+                                it.kind == old.kind &&
+                                    it.name.isNotBlank() &&
+                                    old.label.contains(it.name, ignoreCase = true)
+                            }
+                        }
                         ?: allFresh.firstOrNull { it.kind == old.kind }
+
                     if (matched != null) {
-                        matched.preResolved?.let { engine.saveResolvedPlaylist(jobId, old.trackId, it) }
+                        val pre = matched.preResolved
+                        if (pre != null) {
+                            engine.saveResolvedPlaylist(jobId, old.trackId, pre, sourceMediaUrl = matched.mediaUrl, isDash = isDash)
+                        } else {
+                            // CRITICAL for HLS: delete stale expired resolved_<trackId>.json so fresh mediaUrl is fetched!
+                            engine.deleteResolvedPlaylist(jobId, old.trackId)
+                        }
                         old.copy(
                             mediaUrl = matched.mediaUrl,
-                            preResolved = matched.preResolved,
+                            preResolved = pre,
                             status = TrackStatus.PENDING,
                             error = ""
                         )
                     } else {
+                        engine.deleteResolvedPlaylist(jobId, old.trackId)
                         old.copy(status = TrackStatus.PENDING, error = "")
                     }
                 }
             }
         } catch (e: Exception) {
-            // If manifest couldn't be re-probed (e.g. direct single media playlist), update mediaUrl on single track
-            appendLog(jobId, "WARN: Could not re-probe refreshed manifest (${e.message}); updating base URL directly.")
             if (current.tracks.size == 1 && !current.tracks[0].hasValidSavedFile()) {
+                appendLog(jobId, "WARN: Direct playlist fallback (${e.message}); updating track URL directly.")
+                engine.deleteResolvedPlaylist(jobId, current.tracks[0].trackId)
                 listOf(current.tracks[0].copy(mediaUrl = newUrl, preResolved = null, status = TrackStatus.PENDING, error = ""))
             } else {
-                current.tracks.map { if (it.hasValidSavedFile()) it else it.copy(status = TrackStatus.PENDING, error = "") }
+                throw IllegalStateException("Could not load the new link (${e.message}). Make sure the pasted command/URL is fresh and not expired.")
             }
         }
 
@@ -645,7 +685,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 detail = "Updated stream link ($summary) — keeping saved tracks & segments"
             )
         }
-        appendLog(jobId, "--- Updated stream source ($summary) while keeping saved files ---")
+        appendLog(jobId, "--- Updated stream source ($summary) & cleared stale playlist cache (saved segments kept) ---")
         savePersistedJobs()
         if (autoResume) {
             resume(jobId)
