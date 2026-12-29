@@ -104,13 +104,13 @@ class MultiNetworkBoostTest {
         val session = MultipathJobSession { listOf(wifiRoute, cellRoute) }
         val logs = mutableListOf<String>()
 
-        // Both routes healthy initially -> live boost status shows both
+        // Worker 1 is active on Primary (net_1) while Worker 2 requests a route -> Worker 2 gets Secondary (net_2)
         val lease1 = session.acquirePrimaryOnly()
         session.onChunkBytes("net_1", 128_000L)
         session.onSegmentSuccess("net_1")
-        lease1.release()
 
         val lease2 = session.acquireRoute(totalWorkers = 8, remainingQueueSegments = 100)
+        lease1.release()
         assertEquals("net_2", lease2.route.descriptor.id)
         assertTrue(session.formatLiveBoostLine().startsWith("⚡ Boost: Wi-Fi 5G"))
 
