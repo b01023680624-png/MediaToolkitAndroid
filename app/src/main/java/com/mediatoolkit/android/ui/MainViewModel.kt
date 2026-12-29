@@ -20,6 +20,8 @@ import com.mediatoolkit.android.core.LibraryMediaItem
 import com.mediatoolkit.android.core.LogSharer
 import com.mediatoolkit.android.core.MediaLibraryManager
 import com.mediatoolkit.android.core.NativeToolStatus
+import com.mediatoolkit.android.core.NetworkBoostMode
+import com.mediatoolkit.android.core.NetworkBoostSnapshot
 import com.mediatoolkit.android.core.PreviewSampleResult
 import com.mediatoolkit.android.core.SmartCompressConfig
 import com.mediatoolkit.android.core.StreamProbeResult
@@ -144,6 +146,7 @@ data class DownloaderUiState(
     val historyCount: Int = 0,
     val autoReconnect: Boolean = true,
     val wifiOnlyMode: Boolean = false,
+    val networkBoostMode: NetworkBoostMode = NetworkBoostMode.OFF,
     val multiTcpHttp1: Boolean = true,
     val dnsMode: DnsMode = DnsMode.SYSTEM_IPV4_FIRST,
     val maxConcurrentJobs: Int = 1,
@@ -157,6 +160,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("mediatoolkit_prefs", Context.MODE_PRIVATE)
     val repo = DownloadRepository.getInstance(application)
     val jobs: StateFlow<List<DownloadJobState>> = repo.jobs
+    val boostSnapshot: StateFlow<NetworkBoostSnapshot> = repo.multiNetwork.snapshot
 
     private val _ui = MutableStateFlow(
         DownloaderUiState(
@@ -168,6 +172,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             darkTheme = prefs.getBoolean("dark_theme", true),
             autoReconnect = repo.autoReconnectEnabled,
             wifiOnlyMode = repo.wifiOnlyMode,
+            networkBoostMode = repo.networkBoostMode,
             multiTcpHttp1 = repo.multiTcpHttp1,
             dnsMode = repo.dnsMode,
             maxConcurrentJobs = repo.maxConcurrentJobs,
@@ -337,7 +342,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleWifiOnly(enabled: Boolean) {
         repo.wifiOnlyMode = enabled
-        _ui.value = _ui.value.copy(wifiOnlyMode = enabled)
+        _ui.value = _ui.value.copy(
+            wifiOnlyMode = repo.wifiOnlyMode,
+            networkBoostMode = repo.networkBoostMode
+        )
+    }
+
+    fun updateNetworkBoostMode(mode: NetworkBoostMode) {
+        if (mode.usesCellular && repo.wifiOnlyMode) {
+            repo.wifiOnlyMode = false
+        }
+        repo.networkBoostMode = mode
+        _ui.value = _ui.value.copy(
+            networkBoostMode = repo.networkBoostMode,
+            wifiOnlyMode = repo.wifiOnlyMode
+        )
+    }
+
+    fun wakeAndTestBoostLinks() {
+        repo.multiNetwork.pulsePreviewLease(durationMs = 40_000L)
+        repo.multiNetwork.publishSnapshot(wifiOnlyMode = repo.wifiOnlyMode)
     }
 
     fun toggleMultiTcpHttp1(enabled: Boolean) {

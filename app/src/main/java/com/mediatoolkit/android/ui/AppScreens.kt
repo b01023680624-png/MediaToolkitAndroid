@@ -112,6 +112,7 @@ import com.mediatoolkit.android.core.DnsMode
 import com.mediatoolkit.android.core.DownloadJobState
 import com.mediatoolkit.android.core.FormatUtils
 import com.mediatoolkit.android.core.JobStatus
+import com.mediatoolkit.android.core.NetworkBoostMode
 import com.mediatoolkit.android.core.StreamProbeResult
 import com.mediatoolkit.android.core.TrackKind
 import com.mediatoolkit.android.core.compactUrlForDisplay
@@ -1294,6 +1295,14 @@ private fun QueueJobCard(
                     color = MaterialTheme.colorScheme.secondary
                 )
             }
+            if (job.boostStatusLine.isNotBlank()) {
+                Text(
+                    text = job.boostStatusLine,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.tertiary
+                )
+            }
 
             Text(
                 job.trackSummaryText(),
@@ -1842,7 +1851,14 @@ fun UpdateLinkModal(
 @Composable
 fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
     val context = LocalContext.current
+    val boostSnapshot by viewModel.boostSnapshot.collectAsState()
     var confirmClearHistory by remember { mutableStateOf(false) }
+
+    LaunchedEffect(ui.networkBoostMode) {
+        if (ui.networkBoostMode != NetworkBoostMode.OFF) {
+            viewModel.wakeAndTestBoostLinks()
+        }
+    }
 
     if (confirmClearHistory) {
         AlertDialog(
@@ -2086,6 +2102,104 @@ fun SettingsScreen(ui: DownloaderUiState, viewModel: MainViewModel) {
                         onClick = { viewModel.updateDnsMode(mode) },
                         label = { Text(mode.label, fontSize = 11.sp) }
                     )
+                }
+            }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            Text(
+                "Multi-Network Speed Boost (Wi-Fi + Data / Dual Wi-Fi)",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                "Downloads HLS/DASH segments across multiple networks at the same time (auto-falls back safely if a site locks links to 1 IP).",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                NetworkBoostMode.entries.forEach { boostMode ->
+                    FilterChip(
+                        selected = ui.networkBoostMode == boostMode,
+                        onClick = { viewModel.updateNetworkBoostMode(boostMode) },
+                        label = { Text(boostMode.shortLabel, fontSize = 11.sp) }
+                    )
+                }
+            }
+            if (ui.networkBoostMode != NetworkBoostMode.OFF) {
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val bondingReady = boostSnapshot.activeLinkCount >= 2
+                        Text(
+                            text = if (bondingReady) "⚡ ${boostSnapshot.statusSummary()}" else boostSnapshot.statusSummary(),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (bondingReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                        )
+                        if (ui.networkBoostMode.usesDualWifi) {
+                            val hwText = when {
+                                boostSnapshot.dualWifiSystemEnabled ->
+                                    "Dual Wi-Fi Hardware: Supported & Active ✓"
+                                boostSnapshot.dualWifiSupported ->
+                                    "Dual Wi-Fi Hardware: Supported ✓ — open Wi-Fi Settings → Network acceleration → enable 'Dual band Wi-Fi speed boost' and connect a 2nd Wi-Fi."
+                                else ->
+                                    "Tip (Xiaomi / HyperOS): Open Wi-Fi Settings → Network acceleration → enable 'Dual band Wi-Fi speed boost' to connect a 2nd Wi-Fi band/router."
+                            }
+                            Text(
+                                text = hwText,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (boostSnapshot.vpnActive) {
+                            Text(
+                                text = "VPN detected: Primary traffic stays inside your VPN tunnel; extra links assist directly when reachable.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            OutlinedButton(onClick = {
+                                viewModel.wakeAndTestBoostLinks()
+                                Toast.makeText(context, "Waking & scanning boost network links...", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Default.Refresh, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Wake / Refresh Links", fontSize = 11.sp)
+                            }
+                            if (ui.networkBoostMode.usesDualWifi) {
+                                OutlinedButton(onClick = {
+                                    try {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "Open Settings → Wi-Fi → Network acceleration", Toast.LENGTH_LONG).show()
+                                    }
+                                }) {
+                                    Icon(Icons.Default.Settings, null, Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Wi-Fi Acceleration", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -279,6 +279,7 @@ data class DownloadJobState(
     val speedBytesPerSec: Long = 0L,
     val downloadedBytes: Long = 0L,
     val etaSeconds: Long = 0L,
+    val boostStatusLine: String = "",
     val hasProbedStreams: Boolean = false,
     val pausedByNetworkLoss: Boolean = false,
     val outputPath: String = "",

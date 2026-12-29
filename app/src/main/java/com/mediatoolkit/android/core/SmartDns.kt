@@ -31,7 +31,9 @@ enum class DnsMode(val id: String, val label: String) {
  * - Supports optional Cloudflare 1.1.1.1 / Google 8.8.8.8 DNS-over-HTTPS with automatic fallback to System DNS.
  */
 class SmartDns(
-    initialMode: DnsMode = DnsMode.SYSTEM_IPV4_FIRST
+    initialMode: DnsMode = DnsMode.SYSTEM_IPV4_FIRST,
+    private val systemLookup: (String) -> List<InetAddress> = { Dns.SYSTEM.lookup(it) },
+    private val dohSocketFactory: SocketFactory? = null
 ) : Dns {
 
     private data class CacheEntry(val addresses: List<InetAddress>, val expiresAtMs: Long)
@@ -50,6 +52,11 @@ class SmartDns(
     // Tiny dedicated bootstrap client that connects directly to 1.1.1.1 / 8.8.8.8 IPs (never recurses into SmartDns)
     private val dohClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .apply {
+                if (dohSocketFactory != null) {
+                    socketFactory(dohSocketFactory)
+                }
+            }
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(4, TimeUnit.SECONDS)
             .callTimeout(5, TimeUnit.SECONDS)
@@ -93,7 +100,11 @@ class SmartDns(
     }
 
     private fun resolveSystemIpv4First(host: String): List<InetAddress> {
-        val raw = Dns.SYSTEM.lookup(host)
+        val raw = try {
+            systemLookup(host)
+        } catch (_: Exception) {
+            Dns.SYSTEM.lookup(host)
+        }
         return sortIpv4First(raw)
     }
 

@@ -38,7 +38,9 @@ import javax.crypto.spec.SecretKeySpec
 class DownloadEngine(
     private val context: Context,
     private val fetcher: ManifestFetcher,
-    private val nativeTools: NativeTools
+    private val nativeTools: NativeTools,
+    private val multiNetwork: MultiNetworkManager? = null,
+    private val isWifiOnlyMode: () -> Boolean = { false }
 ) {
     private val aesKeyCache = ConcurrentHashMap<String, ByteArray>()
     private val activeCalls = ConcurrentHashMap<String, MutableSet<Call>>()
@@ -164,18 +166,22 @@ class DownloadEngine(
         onLog: (String) -> Unit
     ): DownloadJobState = withContext(Dispatchers.IO) {
         val jobId = initialJob.jobId
+        val leaseKey = "job:$jobId"
         var job = initialJob.copy(
             status = JobStatus.RUNNING,
             speedBytesPerSec = 0L,
             etaSeconds = 0L,
+            boostStatusLine = "",
             pausedByNetworkLoss = false,
             detail = "Preparing workspace..."
         )
         onStateUpdate(job)
+        multiNetwork?.acquireLease(leaseKey)
 
         try {
-            runJobInternal(job, isStopped, onStateUpdate, onLog)
+            runJobInternal(job, leaseKey, isStopped, onStateUpdate, onLog)
         } finally {
+            multiNetwork?.releaseLease(leaseKey)
             cancelActiveCalls(jobId)
             activeCalls.remove(jobId)
         }
@@ -183,6 +189,7 @@ class DownloadEngine(
 
     private suspend fun runJobInternal(
         initialJob: DownloadJobState,
+        leaseKey: String,
         isStopped: () -> Boolean,
         onStateUpdate: (DownloadJobState) -> Unit,
         onLog: (String) -> Unit
@@ -195,13 +202,24 @@ class DownloadEngine(
         if (availBytes < MIN_FREE_STORAGE_BYTES) {
             val msg = "Low storage space (${FormatUtils.formatBytes(availBytes)} free). Free up space and tap Resume."
             onLog("ERROR: $msg")
-            return job.copy(status = JobStatus.FAILED, activePhase = "", detail = msg)
+            return job.copy(status = JobStatus.FAILED, activePhase = "", boostStatusLine = "", detail = msg)
         }
 
         val wsDir = workspaceDir(jobId)
         val tmpRoot = File(wsDir, "tmp").apply { mkdirs() }
         val tracksDir = File(wsDir, "tracks").apply { mkdirs() }
         val headersMap = CommandParser.parseHeadersMap(job.headers)
+
+        val multipathSession = multiNetwork?.createJobSession(isWifiOnlyMode())
+            ?: MultipathJobSession {
+                listOf(
+                    SegmentRoute(
+                        descriptor = RouteDescriptor("default", "Primary", RouteTransport.DEFAULT, true),
+                        client = fetcher.activeSegmentClient()
+                    )
+                )
+            }
+        var boostBannerLogged = false
 
         val updatedTracks = job.tracks.toMutableList()
         var completedTracksBytes = updatedTracks.sumOf {
@@ -284,6 +302,9 @@ class DownloadEngine(
                             dest = f,
                             retries = job.retryCount,
                             isStopped = isStopped,
+                            multipathSession = multipathSession,
+                            forcePrimaryInitial = true,
+                            onLog = onLog,
                             onChunkBytes = { n -> speedTracker.recordBytes(n) }
                         )
                         preExistingCount++
@@ -333,6 +354,14 @@ class DownloadEngine(
                     val consecutiveExpired = AtomicInteger(0)
                     val workerCount = job.threadCount.coerceIn(1, 24).coerceAtMost(targets.size)
 
+                    if (!boostBannerLogged) {
+                        val activeRoutes = multiNetwork?.resolveActiveRoutes(isWifiOnlyMode()).orEmpty()
+                        if (activeRoutes.size >= 2) {
+                            boostBannerLogged = true
+                            onLog("Multi-Network Boost active: bonding ${activeRoutes.joinToString(" + ") { it.descriptor.label }}")
+                        }
+                    }
+
                     fun emitLiveProgress() {
                         if (isStopped()) return
                         val done = doneCounter.get().coerceIn(0, totalCount)
@@ -354,6 +383,7 @@ class DownloadEngine(
                             speedBytesPerSec = liveSpeed,
                             downloadedBytes = liveTotalBytes,
                             etaSeconds = eta,
+                            boostStatusLine = multipathSession.formatLiveBoostLine(),
                             detail = "${track.label}: $done/$totalCount (${pct.toInt()}%)"
                         )
                         onStateUpdate(job)
@@ -381,13 +411,18 @@ class DownloadEngine(
                                         }
                                         try {
                                             val byteCount = if (seg.keyMethod == "AES-128" && seg.keyUri.isNotBlank()) {
-                                                val keyBytes = fetchAesKey(jobId, seg.keyUri, headersMap, isStopped)
+                                                val keyBytes = fetchAesKey(jobId, seg.keyUri, headersMap, isStopped, multipathSession, onLog)
                                                 val encrypted = downloadBytesWithRetry(
                                                     jobId = jobId,
                                                     url = seg.url,
                                                     headers = headersMap,
                                                     retries = retriesPerSeg,
                                                     isStopped = isStopped,
+                                                    multipathSession = multipathSession,
+                                                    forcePrimaryInitial = false,
+                                                    totalWorkers = workerCount,
+                                                    remainingSegmentsProvider = { (targets.size - cursor.get()).coerceAtLeast(0) },
+                                                    onLog = onLog,
                                                     onChunkBytes = { n -> speedTracker.recordBytes(n) }
                                                 )
                                                 val plain = decryptAes128(encrypted, keyBytes, seg.keyIvHex)
@@ -401,6 +436,11 @@ class DownloadEngine(
                                                     dest = segFile,
                                                     retries = retriesPerSeg,
                                                     isStopped = isStopped,
+                                                    multipathSession = multipathSession,
+                                                    forcePrimaryInitial = false,
+                                                    totalWorkers = workerCount,
+                                                    remainingSegmentsProvider = { (targets.size - cursor.get()).coerceAtLeast(0) },
+                                                    onLog = onLog,
                                                     onChunkBytes = { n -> speedTracker.recordBytes(n) }
                                                 )
                                             }
@@ -451,6 +491,7 @@ class DownloadEngine(
                     onLog("Auto-retry pass $rescuePass/2 for ${missingSegs.size} missing segment(s)...")
                     job = job.copy(
                         speedBytesPerSec = 0L,
+                        boostStatusLine = "",
                         detail = "${track.label}: Retrying ${missingSegs.size} missing segment(s) (pass $rescuePass/2)..."
                     )
                     onStateUpdate(job)
@@ -483,6 +524,7 @@ class DownloadEngine(
                     activePhase = "merging",
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
+                    boostStatusLine = "",
                     detail = "Merging ${track.label}..."
                 )
                 onStateUpdate(job)
@@ -506,6 +548,7 @@ class DownloadEngine(
                 if (job.keys.isNotEmpty() && track.kind != TrackKind.SUBTITLE) {
                     job = job.copy(
                         activePhase = "decrypting",
+                        boostStatusLine = "",
                         detail = "Decrypting ${track.label} with mp4decrypt..."
                     )
                     onStateUpdate(job)
@@ -541,6 +584,7 @@ class DownloadEngine(
                     progress = computeOverallProgress(updatedTracks, job.autoMux, false),
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
+                    boostStatusLine = "",
                     downloadedBytes = completedTracksBytes,
                     detail = "Saved ${track.label} ✓"
                 )
@@ -568,15 +612,19 @@ class DownloadEngine(
                     activePhase = "",
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
+                    boostStatusLine = "",
                     detail = failDetail
                 )
             }
         }
 
+        // Network phase is finished — release boost radio lease before offline FFmpeg muxing/compressing!
+        multiNetwork?.releaseLease(leaseKey)
+
         // Step 4: Final Lossless Muxing with bundled ARM64 FFmpeg + Export to Downloads/MediaToolkit/
         val completedTracks = updatedTracks.filter { it.hasValidSavedFile() }
         if (completedTracks.isEmpty()) {
-            return job.copy(status = JobStatus.FAILED, activePhase = "", detail = "No tracks completed.")
+            return job.copy(status = JobStatus.FAILED, activePhase = "", boostStatusLine = "", detail = "No tracks completed.")
         }
 
         val requiredMuxBytes = completedTracks.sumOf { File(it.savedFile).length() } + 32L * 1024L * 1024L
@@ -774,14 +822,28 @@ class DownloadEngine(
         }
     }
 
+    private class RetryOnPrimaryRouteException : RuntimeException()
+
     private suspend fun fetchAesKey(
         jobId: String,
         uri: String,
         headers: Map<String, String>,
-        isStopped: () -> Boolean
+        isStopped: () -> Boolean,
+        multipathSession: MultipathJobSession? = null,
+        onLog: (String) -> Unit = {}
     ): ByteArray {
         aesKeyCache[uri]?.let { return it }
-        val bytes = downloadBytesWithRetry(jobId, uri, headers, 3, isStopped) {}
+        val bytes = downloadBytesWithRetry(
+            jobId = jobId,
+            url = uri,
+            headers = headers,
+            retries = 3,
+            isStopped = isStopped,
+            multipathSession = multipathSession,
+            forcePrimaryInitial = true,
+            onLog = onLog,
+            onChunkBytes = {}
+        )
         aesKeyCache[uri] = bytes
         return bytes
     }
@@ -820,20 +882,48 @@ class DownloadEngine(
         headers: Map<String, String>,
         retries: Int,
         isStopped: () -> Boolean,
+        multipathSession: MultipathJobSession? = null,
+        forcePrimaryInitial: Boolean = false,
+        totalWorkers: Int = 1,
+        remainingSegmentsProvider: () -> Int = { Int.MAX_VALUE },
+        onLog: (String) -> Unit = {},
         onChunkBytes: (Long) -> Unit
     ): ByteArray {
         var lastErr: Exception? = null
         val maxRetries = retries.coerceIn(0, 10)
-        for (attempt in 0..maxRetries) {
+        var forcePrimary = forcePrimaryInitial
+        var secondaryFailoverUsed = false
+        var attempt = 0
+        while (attempt <= maxRetries) {
             if (isStopped()) throw CancellationException("Paused")
+            val lease = if (multipathSession == null) {
+                null
+            } else if (forcePrimary) {
+                multipathSession.acquirePrimaryOnly()
+            } else {
+                multipathSession.acquireRoute(
+                    totalWorkers = totalWorkers,
+                    remainingQueueSegments = remainingSegmentsProvider()
+                )
+            }
+            val client = lease?.route?.client ?: fetcher.activeSegmentClient()
+            val routeId = lease?.route?.descriptor?.id ?: "default"
             val req = buildSegmentRequest(url, headers)
-            val call = fetcher.activeSegmentClient().newCall(req)
+            val call = client.newCall(req)
             registerCall(jobId, call)
             try {
-                call.execute().use { resp ->
+                val result = call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val code = resp.code
                         if (code == 401 || code == 403 || code == 404 || code == 410) {
+                            if (multipathSession != null &&
+                                !forcePrimary &&
+                                !secondaryFailoverUsed &&
+                                (code == 401 || code == 403 || code == 410) &&
+                                multipathSession.onAuthHttpError(routeId, code, onLog)
+                            ) {
+                                throw RetryOnPrimaryRouteException()
+                            }
                             throw IllegalStateException("HTTP $code (link may have expired)")
                         }
                         throw RuntimeException("HTTP $code")
@@ -850,13 +940,21 @@ class DownloadEngine(
                             val n = inp.read(buf)
                             if (n == -1) break
                             if (n > 0) {
+                                val nb = n.toLong()
                                 baos.write(buf, 0, n)
-                                onChunkBytes(n.toLong())
+                                onChunkBytes(nb)
+                                multipathSession?.onChunkBytes(routeId, nb)
                             }
                         }
                     }
-                    return baos.toByteArray()
+                    baos.toByteArray()
                 }
+                multipathSession?.onSegmentSuccess(routeId)
+                return result
+            } catch (_: RetryOnPrimaryRouteException) {
+                secondaryFailoverUsed = true
+                forcePrimary = true
+                continue
             } catch (ce: CancellationException) {
                 throw ce
             } catch (fatal: IllegalStateException) {
@@ -864,6 +962,15 @@ class DownloadEngine(
             } catch (e: Exception) {
                 if (isStopped() || call.isCanceled()) throw CancellationException("Paused")
                 lastErr = e
+                val shouldFailover = multipathSession != null &&
+                    !forcePrimary &&
+                    !secondaryFailoverUsed &&
+                    multipathSession.onIoError(routeId, e.message ?: e.javaClass.simpleName, onLog)
+                if (shouldFailover) {
+                    secondaryFailoverUsed = true
+                    forcePrimary = true
+                    continue
+                }
                 if (attempt < maxRetries) {
                     val isRateLimited = e.message?.contains("429") == true || e.message?.contains("503") == true
                     val baseMs = if (isRateLimited) 1200L else 350L
@@ -871,8 +978,10 @@ class DownloadEngine(
                     val jitter = (System.nanoTime() and 0xFFL)
                     delay(expMs + jitter)
                 }
+                attempt++
             } finally {
                 unregisterCall(jobId, call)
+                lease?.release()
             }
         }
         throw lastErr ?: RuntimeException("Download failed")
@@ -889,21 +998,49 @@ class DownloadEngine(
         dest: File,
         retries: Int,
         isStopped: () -> Boolean,
+        multipathSession: MultipathJobSession? = null,
+        forcePrimaryInitial: Boolean = false,
+        totalWorkers: Int = 1,
+        remainingSegmentsProvider: () -> Int = { Int.MAX_VALUE },
+        onLog: (String) -> Unit = {},
         onChunkBytes: (Long) -> Unit
     ): Long {
         var lastErr: Exception? = null
         val maxRetries = retries.coerceIn(0, 10)
         val part = File(dest.parentFile, "${dest.name}.part")
-        for (attempt in 0..maxRetries) {
+        var forcePrimary = forcePrimaryInitial
+        var secondaryFailoverUsed = false
+        var attempt = 0
+        while (attempt <= maxRetries) {
             if (isStopped()) throw CancellationException("Paused")
+            val lease = if (multipathSession == null) {
+                null
+            } else if (forcePrimary) {
+                multipathSession.acquirePrimaryOnly()
+            } else {
+                multipathSession.acquireRoute(
+                    totalWorkers = totalWorkers,
+                    remainingQueueSegments = remainingSegmentsProvider()
+                )
+            }
+            val client = lease?.route?.client ?: fetcher.activeSegmentClient()
+            val routeId = lease?.route?.descriptor?.id ?: "default"
             val req = buildSegmentRequest(url, headers)
-            val call = fetcher.activeSegmentClient().newCall(req)
+            val call = client.newCall(req)
             registerCall(jobId, call)
             try {
-                call.execute().use { resp ->
+                val writtenBytes = call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val code = resp.code
                         if (code == 401 || code == 403 || code == 404 || code == 410) {
+                            if (multipathSession != null &&
+                                !forcePrimary &&
+                                !secondaryFailoverUsed &&
+                                (code == 401 || code == 403 || code == 410) &&
+                                multipathSession.onAuthHttpError(routeId, code, onLog)
+                            ) {
+                                throw RetryOnPrimaryRouteException()
+                            }
                             throw IllegalStateException("HTTP $code (link may have expired)")
                         }
                         throw RuntimeException("HTTP $code")
@@ -921,9 +1058,11 @@ class DownloadEngine(
                                 val n = inp.read(buf)
                                 if (n == -1) break
                                 if (n > 0) {
+                                    val nb = n.toLong()
                                     out.write(buf, 0, n)
-                                    written += n.toLong()
-                                    onChunkBytes(n.toLong())
+                                    written += nb
+                                    onChunkBytes(nb)
+                                    multipathSession?.onChunkBytes(routeId, nb)
                                 }
                             }
                         }
@@ -936,8 +1075,15 @@ class DownloadEngine(
                         part.copyTo(dest, overwrite = true)
                         part.delete()
                     }
-                    return written
+                    written
                 }
+                multipathSession?.onSegmentSuccess(routeId)
+                return writtenBytes
+            } catch (_: RetryOnPrimaryRouteException) {
+                part.delete()
+                secondaryFailoverUsed = true
+                forcePrimary = true
+                continue
             } catch (ce: CancellationException) {
                 part.delete()
                 throw ce
@@ -948,6 +1094,15 @@ class DownloadEngine(
                 part.delete()
                 if (isStopped() || call.isCanceled()) throw CancellationException("Paused")
                 lastErr = e
+                val shouldFailover = multipathSession != null &&
+                    !forcePrimary &&
+                    !secondaryFailoverUsed &&
+                    multipathSession.onIoError(routeId, e.message ?: e.javaClass.simpleName, onLog)
+                if (shouldFailover) {
+                    secondaryFailoverUsed = true
+                    forcePrimary = true
+                    continue
+                }
                 if (attempt < maxRetries) {
                     val isRateLimited = e.message?.contains("429") == true || e.message?.contains("503") == true
                     val baseMs = if (isRateLimited) 1200L else 350L
@@ -955,8 +1110,10 @@ class DownloadEngine(
                     val jitter = (System.nanoTime() and 0xFFL)
                     delay(expMs + jitter)
                 }
+                attempt++
             } finally {
                 unregisterCall(jobId, call)
+                lease?.release()
             }
         }
         throw lastErr ?: RuntimeException("Download failed")

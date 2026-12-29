@@ -106,12 +106,12 @@ jobs:
 
           Standalone Android APK (**arm64-v8a**, Android 8.0+) with bundled **FFmpeg 9.1** and **mp4decrypt (Bento4)** — tap to install, no Termux required!
 
-          ### What's New in v1.3.3 (Cleaner Compression Options & Configurable Auto-Compress)
-          - **Sorted, Categorized Compression Picker:** Presets are now cleanly grouped into **Fast — Phone Hardware (~8× Speed)**, **Max Quality — Software CPU**, **Compact Size & Compatibility**, and **Custom Settings**, with instant **Speed**, **Estimated Savings**, and **BT.709 Color Lock** badges.
-          - **Cleaner Custom Mode:** Organized into 3 clear sections (`1. Video Encoder & Quality`, `2. Resolution & CPU Speed`, `3. Audio, Container & Subtitles`), hiding irrelevant CPU speed chips when Hardware encoding is selected.
-          - **Select Compression Options Right on the Download Tab:** Turning on **Auto-Compress After Download** now shows 1-tap quick preset chips plus an **All / Custom...** button to pick any preset or full Custom settings (Codec, CRF / Target Size MB, 10-bit, Cinema Sharp, Resolution, Audio, Container) directly before downloading!
+          ### What's New in v1.4.5 (Multi-Network Speed Boost: Wi-Fi + Data & Dual Wi-Fi)
+          - **Multi-Network Speed Boost (Settings → Network):** Combine **Wi-Fi + Mobile Data**, **Dual Wi-Fi (Wi-Fi 1 + Wi-Fi 2 STA+STA / Xiaomi HyperOS Dual WLAN)**, or **All Available Links** to download HLS/DASH segments across multiple radios simultaneously with per-network DNS/DoH resolution.
+          - **Adaptive Speed Balancing & Auto IP-Lock Fallback:** Dynamically weights segment workers by each link's live throughput, keeps slow links off the final segments to avoid 99% tail stalls, and automatically falls back to your primary link if a site locks stream tokens to a single IP (`HTTP 401/403`).
+          - **Live Per-Link Speed Readout & Xiaomi Network Acceleration Fix:** Shows live per-network speed breakdown (`⚡ Boost: Wi-Fi 5G + Mobile Data`) on active queue cards and prevents false auto-pauses when Xiaomi HyperOS toggles auxiliary boost interfaces.
 
-          > **Updating from `v1.1.0+`?** Tap **Update** inside MediaToolkit to install `v1.3.3` directly in place!
+          > **Updating from `v1.1.0+`?** Tap **Check for Updates** in Settings inside MediaToolkit to install `v1.4.5` directly in place!
 
           **Commit:** `__SHA__`
           EOF

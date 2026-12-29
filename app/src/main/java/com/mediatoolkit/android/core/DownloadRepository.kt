@@ -31,13 +31,25 @@ import java.util.concurrent.atomic.AtomicLong
 
 class DownloadRepository private constructor(private val appContext: Context) {
 
+    private val prefs = appContext.getSharedPreferences("mediatoolkit_prefs", Context.MODE_PRIVATE)
+
     val fetcher = ManifestFetcher()
     val nativeTools = NativeTools(appContext)
-    val engine = DownloadEngine(appContext, fetcher, nativeTools)
+    val multiNetwork = MultiNetworkManager(
+        context = appContext,
+        fetcher = fetcher,
+        initialMode = NetworkBoostMode.fromId(prefs.getString("network_boost_mode", NetworkBoostMode.OFF.id))
+    )
+    val engine = DownloadEngine(
+        context = appContext,
+        fetcher = fetcher,
+        nativeTools = nativeTools,
+        multiNetwork = multiNetwork,
+        isWifiOnlyMode = { wifiOnlyMode }
+    )
     val toolsRunner = MediaToolsRunner(appContext, nativeTools, engine)
     val history = DownloadHistory(File(appContext.filesDir, "download_history.json"))
 
-    private val prefs = appContext.getSharedPreferences("mediatoolkit_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateFile = File(appContext.filesDir, "jobs_state.json")
 
@@ -67,12 +79,30 @@ class DownloadRepository private constructor(private val appContext: Context) {
         set(value) {
             field = value
             prefs.edit().putBoolean("wifi_only_mode", value).apply()
-            if (value && !isOnUnmeteredWifi()) {
+            if (value && networkBoostMode.usesCellular) {
+                networkBoostMode = if (networkBoostMode == NetworkBoostMode.ALL_AVAILABLE) {
+                    NetworkBoostMode.DUAL_WIFI
+                } else {
+                    NetworkBoostMode.OFF
+                }
+            }
+            multiNetwork.publishSnapshot(wifiOnlyMode = value)
+            if (value && !isOnUnmeteredWifi() && !multiNetwork.hasAnyUsableNetwork(wifiOnlyMode = true)) {
                 pauseRunningForNetwork("Wi-Fi Only mode enabled on mobile data — auto-pausing...")
             } else if (!value) {
                 resumeNetworkPausedJobs("Wi-Fi Only mode disabled — resuming downloads ✓")
                 scheduleNext()
             }
+        }
+
+    @Volatile
+    var networkBoostMode: NetworkBoostMode =
+        NetworkBoostMode.fromId(prefs.getString("network_boost_mode", NetworkBoostMode.OFF.id))
+        set(value) {
+            field = value
+            prefs.edit().putString("network_boost_mode", value.id).apply()
+            multiNetwork.mode = value
+            multiNetwork.publishSnapshot(wifiOnlyMode = wifiOnlyMode)
         }
 
     @Volatile
@@ -97,6 +127,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
             field = value
             fetcher.forceMultiTcpHttp1 = value
             prefs.edit().putBoolean("multi_tcp_http1", value).apply()
+            multiNetwork.publishSnapshot(wifiOnlyMode = wifiOnlyMode)
         }
 
     @Volatile
@@ -104,6 +135,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
         set(value) {
             field = value
             fetcher.smartDns.mode = value
+            multiNetwork.onDnsModeChanged(value)
             prefs.edit().putString("dns_mode", value.id).apply()
         }
 
@@ -226,6 +258,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     activePhase = "",
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
+                    boostStatusLine = "",
                     pausedByNetworkLoss = true,
                     detail = if (wifiOnlyMode) "Paused (waiting for Wi-Fi — will auto-resume)"
                     else "Paused (no internet — will auto-resume when back online)"
@@ -252,7 +285,11 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 .build()
             cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
-                    if (autoReconnectEnabled || wifiOnlyMode) {
+                    // Only pause if NO usable network remains (prevents false pauses on Xiaomi HyperOS
+                    // or Multi-Network Boost when an auxiliary mobile/2nd-Wi-Fi link drops!)
+                    if ((autoReconnectEnabled || wifiOnlyMode) &&
+                        !multiNetwork.hasAnyUsableNetwork(wifiOnlyMode = wifiOnlyMode, excludingNetwork = network)
+                    ) {
                         pauseRunningForNetwork("Network disconnected — auto-pausing (will auto-resume when back online)...")
                     }
                 }
@@ -261,7 +298,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                    if (wifiOnlyMode && !isWifi) {
+                    if (wifiOnlyMode && !isWifi && !isOnUnmeteredWifi() && !multiNetwork.hasAnyUsableNetwork(wifiOnlyMode = true)) {
                         pauseRunningForNetwork("Switched to mobile data (Wi-Fi Only mode) — auto-pausing until Wi-Fi returns...")
                     } else if (isWifi && (autoReconnectEnabled || wifiOnlyMode)) {
                         resumeNetworkPausedJobs("Wi-Fi restored — auto-resuming download ✓")
@@ -270,7 +307,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 }
 
                 override fun onAvailable(network: Network) {
-                    if (wifiOnlyMode && !isOnUnmeteredWifi()) return
+                    if (wifiOnlyMode && !isOnUnmeteredWifi() && !multiNetwork.hasAnyUsableNetwork(wifiOnlyMode = true)) return
                     if (autoReconnectEnabled || wifiOnlyMode) {
                         resumeNetworkPausedJobs("Network restored — auto-resuming download ✓")
                         scheduleNext()
@@ -726,6 +763,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     activePhase = "",
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
+                    boostStatusLine = "",
                     pausedByNetworkLoss = false,
                     detail = "Paused at ${it.progress.toInt()}% — tap Resume to continue"
                 )
@@ -752,6 +790,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                 status = JobStatus.QUEUED,
                 speedBytesPerSec = 0L,
                 etaSeconds = 0L,
+                boostStatusLine = "",
                 pausedByNetworkLoss = false,
                 detail = "Resuming (keeping saved tracks & segments)..."
             )
@@ -774,6 +813,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                     activePhase = "",
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
+                    boostStatusLine = "",
                     pausedByNetworkLoss = false,
                     detail = "Canceled by user"
                 )
@@ -827,6 +867,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         status = JobStatus.QUEUED,
                         speedBytesPerSec = 0L,
                         etaSeconds = 0L,
+                        boostStatusLine = "",
                         pausedByNetworkLoss = false,
                         detail = "Queued for resume..."
                     )
@@ -856,6 +897,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         status = JobStatus.QUEUED,
                         speedBytesPerSec = 0L,
                         etaSeconds = 0L,
+                        boostStatusLine = "",
                         pausedByNetworkLoss = false,
                         detail = "Retrying (keeping saved tracks & segments)..."
                     )
@@ -1039,6 +1081,7 @@ class DownloadRepository private constructor(private val appContext: Context) {
                         activePhase = "",
                         speedBytesPerSec = 0L,
                         etaSeconds = 0L,
+                        boostStatusLine = "",
                         pausedByNetworkLoss = byNet,
                         detail = when {
                             byNet && wifiOnlyMode -> "Paused (waiting for Wi-Fi — will auto-resume)"
